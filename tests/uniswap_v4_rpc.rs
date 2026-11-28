@@ -15,15 +15,15 @@
 
 use std::sync::Arc;
 
-use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_network::TransactionBuilder;
 use alloy_primitives::aliases::{I24, U24};
 use alloy_primitives::{Address, B256, Bytes, U256, address, b256};
-use alloy_provider::network::AnyNetwork;
-use alloy_provider::{Provider, RootProvider};
-use alloy_rpc_types_eth::TransactionRequest;
 use alloy_sol_types::SolCall;
 use anyhow::{Context, Result, anyhow, ensure};
+use evm_amm_state::alloy_eips::{BlockId, BlockNumberOrTag};
+use evm_amm_state::alloy_network::TransactionBuilder;
+use evm_amm_state::alloy_provider::network::AnyNetwork;
+use evm_amm_state::alloy_provider::{Provider, RootProvider};
+use evm_amm_state::alloy_rpc_types_eth::TransactionRequest;
 
 use evm_amm_state::adapters::storage::{v3_tick_bitmap_storage_key_with_base, v3_word_position};
 use evm_amm_state::adapters::uniswap_v4::{ResolvedV4Pool, tick_info_slots};
