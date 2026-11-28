@@ -603,8 +603,14 @@ impl TryFrom<&PoolRegistration> for PersistedRegistration {
                     registration.key.clone(),
                 ));
             }
+            PoolKey::UniswapV4(_) => {
+                return Err(AmmRegistrationPersistenceError::InvalidRegistration {
+                    pool: registration.key.clone(),
+                    reason: "built-in protocol is not supported by this archive version",
+                });
+            }
             #[cfg(feature = "experimental-protocols")]
-            PoolKey::BalancerV3(_) | PoolKey::Erc4626(_) | PoolKey::UniswapV4(_) => {
+            PoolKey::BalancerV3(_) | PoolKey::Erc4626(_) => {
                 return Err(AmmRegistrationPersistenceError::InvalidRegistration {
                     pool: registration.key.clone(),
                     reason: "built-in protocol is not supported by this archive version",
