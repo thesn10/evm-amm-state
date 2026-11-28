@@ -111,8 +111,9 @@ Each protocol is a single [`AmmAdapter`] implementation; the
 | Solidly V2 (Aerodrome / Velodrome) | `solidly-v2` | pool `getAmountOut` | named slots (config layout) | `Sync` → two exact slot writes |
 | Aero (Dromos) volatile | `solidly-v2` + `SolidlyPoolVariant::AeroVolatile` | pool `getAmountOutWithTotalFee` / `getAmountInWithTotalFee` under the configured caller and gas price | named slots (`SolidlyStorageLayout::aero_volatile`) plus `POOL_TYPE()` identity and the reviewed factory/module cells | `Sync` → two exact slot writes |
 | **Curve** (StableSwap, StableSwap-NG, CryptoSwap v2, Tricrypto-NG) | `curve` | pool `get_dy` | discover → verify (`get_dy` read-set) | `TokenExchange` + liquidity events → slot resync |
+| Uniswap V4, hookless pools (opt-in) | `uniswap-v4` | `V4Quoter.quoteExactInputSingle` | `PoolManager` statics + multi-word tick scan inside the singleton (fixed `StateLibrary` layout, no discover step), or the one-shot full-range program sync | `Swap` → exact slot0 + liquidity writes; `ModifyLiquidity` → exact tick, bitmap and active-liquidity transition where the touched ticks are warm, slot re-verification otherwise; `ProtocolFeeUpdated` → exact masked write |
 
-All protocol adapters are on by default; one V3-family adapter routes
+All protocol adapters except `uniswap-v4` are on by default; one V3-family adapter routes
 Uniswap V3, Pancake V3, and Slipstream, but swap-transition capability is
 family- and deployment-specific. Canonical Uniswap V3 has registration-scoped
 `Exact` capability. The reviewed Base BIFI and Optimism mooBIFI Slipstream

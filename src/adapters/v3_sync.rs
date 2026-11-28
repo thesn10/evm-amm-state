@@ -327,6 +327,23 @@ impl V3SyncSpec {
         }
     }
 
+    /// Uniswap V4 spec for one pool inside the `PoolManager`: the caller's
+    /// `static_slots`, no observation ring (V4 has no oracle), and the three
+    /// `TickInfo` words of every initialized tick. Build `layout` with
+    /// [`uniswap_v4::storage_layout`](super::uniswap_v4::storage_layout).
+    #[cfg(feature = "uniswap-v4")]
+    pub fn uniswap_v4(layout: V3StorageLayout, static_slots: Vec<U256>) -> Self {
+        let (min_word, max_word) = full_word_range(layout.tick_spacing);
+        Self {
+            static_slots,
+            observations: None,
+            min_word,
+            max_word,
+            layout,
+            tick_info_words: 3,
+        }
+    }
+
     /// Number of consecutive storage words emitted for each initialized tick.
     pub const fn tick_info_words(&self) -> usize {
         self.tick_info_words as usize
@@ -718,17 +735,21 @@ impl V3TickSnapshot {
         }
     }
 
+    /// Uniswap V4 ticks have three words; the missing fourth reads as zero
+    /// and is never written back (`storage_entries` takes `tick_info_words`).
     fn from_storage_words(tick: i32, words: &[U256]) -> Result<Self, V3SyncError> {
-        let info: [U256; 4] = words
-            .get(..4)
-            .and_then(|slice| slice.try_into().ok())
-            .ok_or_else(|| {
-                V3SyncError::Malformed(format!("tick {tick} has fewer than four info words"))
-            })?;
+        if words.len() < 3 {
+            return Err(V3SyncError::Malformed(format!(
+                "tick {tick} has fewer than three info words"
+            )));
+        }
+        let mut info = [U256::ZERO; 4];
+        let known = words.len().min(4);
+        info[..known].copy_from_slice(&words[..known]);
         Ok(Self {
             tick,
             info,
-            extra_info: words[4..].to_vec(),
+            extra_info: words.get(4..).unwrap_or_default().to_vec(),
         })
     }
 
@@ -806,9 +827,9 @@ fn decode_tick_records(
     count: usize,
     info_words: usize,
 ) -> Result<Vec<V3TickSnapshot>, V3SyncError> {
-    if info_words < 4 {
+    if info_words < 3 {
         return Err(V3SyncError::Malformed(format!(
-            "tick record declares {info_words} info words, need at least four"
+            "tick record declares {info_words} info words, need at least three"
         )));
     }
     let record_words = info_words + 1;

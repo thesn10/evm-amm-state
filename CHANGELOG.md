@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add the opt-in `uniswap-v4` adapter for hookless Uniswap V4 pools.
+  `PoolKey::UniswapV4(pool_id)` registrations carry `UniswapV4Metadata`
+  (pool manager, currencies, fee, tick spacing, optional quoter and
+  wrapped-native token); pools with hooks fail closed. Cold start reuses the V3
+  windowed planner and one-shot sync program over the pool's cells inside the
+  `PoolManager`; quotes go through the `V4Quoter` (`SimConfig::v4_quoter`).
+  `Swap`, `ModifyLiquidity` and `ProtocolFeeUpdated` apply exact writes where
+  their parents are warm and request slot re-verification otherwise.
+- `v3_sync` accepts three-word tick records.
+
 ## [0.3.1-alpha.10] - Unreleased candidate
 
 - Add the opt-in `live-runtime` canonical state source owner. Complete source

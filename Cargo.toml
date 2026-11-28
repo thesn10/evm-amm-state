@@ -61,8 +61,9 @@ slipstream = ["uniswap-v3"] # served by the V3-family adapter
 balancer-v2 = ["adapters"]
 solidly-v2 = ["adapters"] # Aerodrome / Velodrome V2 reserves pools
 curve = ["adapters"]      # Curve StableSwap plain pools (get_dy)
+uniswap-v4 = ["uniswap-v3"] # reuses the V3 tick-bitmap key helpers and sync programs
 
-# Reserved protocol identities (BalancerV3 / Erc4626 / UniswapV4) with no adapter
+# Reserved protocol identities (BalancerV3 / Erc4626) with no adapter
 # yet; off by default so the default surface only advertises implemented protocols.
 experimental-protocols = []
 
@@ -264,6 +265,10 @@ required-features = ["uniswap-v3"]
 [[test]]
 name = "v3_full_sync_rpc"
 required-features = ["uniswap-v3"]
+
+[[test]]
+name = "uniswap_v4_rpc"
+required-features = ["uniswap-v4"]
 
 # Live parity for event-sourced V3 Mint/Burn (env-gated, #[ignore]): for a real
 # add- and remove-liquidity tx, apply the event and assert the adapter's writes

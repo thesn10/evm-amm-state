@@ -742,6 +742,13 @@ fn inject_and_record(cache: &mut EvmCache, entries: Vec<(Address, U256, U256)>) 
 /// [`supports_one_shot_hydration`] is exactly `hydration_kind(pool).is_some()`,
 /// so classification and execution can never disagree.
 fn hydration_kind(pool: &PoolRegistration) -> Option<HydrationKind> {
+    #[cfg(feature = "uniswap-v4")]
+    if let Ok(resolved) = super::uniswap_v4::ResolvedV4Pool::resolve(pool) {
+        return Some(HydrationKind::V3 {
+            pool: resolved.pool_manager,
+            spec: Box::new(resolved.sync_spec()),
+        });
+    }
     let address = pool.key.address()?;
 
     #[cfg(feature = "uniswap-v3")]
@@ -857,6 +864,11 @@ fn fast_metadata_complete(pool: &PoolRegistration) -> bool {
         }
         ProtocolMetadata::BalancerV2(m) => m.vault.is_some() && !m.balance_slots.is_empty(),
         ProtocolMetadata::Curve(m) => !m.coins.is_empty() && !m.discovered_slots.is_empty(),
+        // V4 `finish` only records the warmed slots, which the fast path records too.
+        #[cfg(feature = "uniswap-v4")]
+        ProtocolMetadata::UniswapV4(_) => super::uniswap_v4::ResolvedV4Pool::resolve(pool).is_ok(),
+        #[cfg(not(feature = "uniswap-v4"))]
+        ProtocolMetadata::UniswapV4(_) => false,
         // No known completeness contract → let the normal cold_start finalize it.
         ProtocolMetadata::Unknown | ProtocolMetadata::Custom(_) => false,
     }
@@ -1225,6 +1237,15 @@ where
 
 #[cfg(feature = "live-runtime")]
 fn record_v3_prepared_slots(pool: &mut PoolRegistration, entries: &[(Address, U256, U256)]) {
+    #[cfg(feature = "uniswap-v4")]
+    if let Ok(resolved) = super::uniswap_v4::ResolvedV4Pool::resolve(pool) {
+        let slots: Vec<(Address, U256)> = entries
+            .iter()
+            .map(|(address, slot, _)| (*address, *slot))
+            .collect();
+        super::uniswap_v4::record_warmed_slots(pool, resolved.pool_manager, &slots);
+        return;
+    }
     let Some(address) = pool.key.address() else {
         return;
     };

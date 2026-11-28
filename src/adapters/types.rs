@@ -667,8 +667,7 @@ pub enum ProtocolId {
     /// ERC-4626 tokenized vaults — reserved identity, no adapter yet.
     #[cfg(feature = "experimental-protocols")]
     Erc4626,
-    /// Uniswap V4 — reserved identity, no adapter yet.
-    #[cfg(feature = "experimental-protocols")]
+    /// Uniswap V4 singleton `PoolManager` pools.
     UniswapV4,
     /// A third-party protocol, identified by a `'static` name.
     Custom(&'static str),
@@ -698,8 +697,7 @@ pub enum PoolKey {
     /// ERC-4626 vault, keyed by address (reserved; no adapter yet).
     #[cfg(feature = "experimental-protocols")]
     Erc4626(Address),
-    /// Uniswap V4 pool, keyed by its 32-byte pool id (reserved; no adapter yet).
-    #[cfg(feature = "experimental-protocols")]
+    /// Uniswap V4 pool, keyed by its 32-byte pool id inside the `PoolManager`.
     UniswapV4(B256),
     /// A third-party pool identity (see [`CustomPoolKey`]).
     Custom(CustomPoolKey),
@@ -720,7 +718,6 @@ impl PoolKey {
             Self::Curve(_) => ProtocolId::Curve,
             #[cfg(feature = "experimental-protocols")]
             Self::Erc4626(_) => ProtocolId::Erc4626,
-            #[cfg(feature = "experimental-protocols")]
             Self::UniswapV4(_) => ProtocolId::UniswapV4,
             Self::Custom(key) => key.protocol(),
         }
@@ -738,18 +735,14 @@ impl PoolKey {
             #[cfg(feature = "experimental-protocols")]
             Self::BalancerV3(address) | Self::Erc4626(address) => Some(*address),
             Self::Custom(key) => key.address(),
-            Self::BalancerV2(_) => None,
-            #[cfg(feature = "experimental-protocols")]
-            Self::UniswapV4(_) => None,
+            Self::BalancerV2(_) | Self::UniswapV4(_) => None,
         }
     }
 
     /// Return the bytes32 identity for bytes32-keyed pools.
     pub fn bytes32(&self) -> Option<B256> {
         match self {
-            Self::BalancerV2(id) => Some(*id),
-            #[cfg(feature = "experimental-protocols")]
-            Self::UniswapV4(id) => Some(*id),
+            Self::BalancerV2(id) | Self::UniswapV4(id) => Some(*id),
             Self::Custom(key) => key.bytes32(),
             Self::UniswapV2(_)
             | Self::UniswapV3(_)
@@ -1155,6 +1148,8 @@ pub enum ProtocolMetadata {
     SolidlyV2(SolidlyV2Metadata),
     /// Curve pool metadata.
     Curve(CurveMetadata),
+    /// Uniswap V4 pool metadata.
+    UniswapV4(UniswapV4Metadata),
     /// Opaque third-party metadata, downcast by the custom adapter.
     Custom(Arc<dyn Any + Send + Sync>),
 }
@@ -1170,6 +1165,7 @@ impl fmt::Debug for ProtocolMetadata {
             Self::BalancerV2(metadata) => f.debug_tuple("BalancerV2").field(metadata).finish(),
             Self::SolidlyV2(metadata) => f.debug_tuple("SolidlyV2").field(metadata).finish(),
             Self::Curve(metadata) => f.debug_tuple("Curve").field(metadata).finish(),
+            Self::UniswapV4(metadata) => f.debug_tuple("UniswapV4").field(metadata).finish(),
             Self::Custom(_) => f.write_str("Custom(..)"),
         }
     }
@@ -1203,6 +1199,7 @@ impl ProtocolMetadata {
             Self::SolidlyV2(_) => Some(ProtocolId::SolidlyV2),
             Self::BalancerV2(_) => Some(ProtocolId::BalancerV2),
             Self::Curve(_) => Some(ProtocolId::Curve),
+            Self::UniswapV4(_) => Some(ProtocolId::UniswapV4),
             Self::Unknown | Self::Custom(_) => None,
         }
     }
@@ -1241,6 +1238,10 @@ impl ProtocolMetadata {
             ProtocolMetadata::SolidlyV2(metadata) => pair(metadata.token0, metadata.token1),
             ProtocolMetadata::BalancerV2(metadata) => many(&metadata.tokens),
             ProtocolMetadata::Curve(metadata) => many(&metadata.coins),
+            ProtocolMetadata::UniswapV4(metadata) => pair(
+                metadata.token(metadata.currency0),
+                metadata.token(metadata.currency1),
+            ),
             ProtocolMetadata::Unknown | ProtocolMetadata::Custom(_) => None,
         }
     }
@@ -1263,6 +1264,8 @@ impl ProtocolMetadata {
     ///   the pool's own `quoter`, else [`SimConfig::v3_quoter`]).
     /// - Uniswap V2 → [`SimConfig::v2_router`].
     /// - Balancer V2 → the pool's `vault` (empty until the vault is known).
+    /// - Uniswap V4 → the resolved `V4Quoter` ([`UniswapV4Metadata::quote_target`])
+    ///   and the `PoolManager` it unlocks.
     /// - **Solidly V2 and Curve → empty.** Both self-quote against the pool
     ///   itself (`getAmountOut` / `get_dy`), whose bytecode is already handled as
     ///   pool code. Two of their quote-path dependencies are deliberately *not*
@@ -1285,11 +1288,130 @@ impl ProtocolMetadata {
             | ProtocolMetadata::PancakeV3(metadata)
             | ProtocolMetadata::Slipstream(metadata) => vec![metadata.quote_target(config)],
             ProtocolMetadata::BalancerV2(metadata) => metadata.vault.into_iter().collect(),
+            ProtocolMetadata::UniswapV4(metadata) => std::iter::once(metadata.quote_target(config))
+                .chain(metadata.pool_manager)
+                .collect(),
             ProtocolMetadata::SolidlyV2(_)
             | ProtocolMetadata::Curve(_)
             | ProtocolMetadata::Unknown
             | ProtocolMetadata::Custom(_) => Vec::new(),
         }
+    }
+}
+
+/// Metadata for one Uniswap V4 pool: its `PoolKey` inside a singleton `PoolManager`.
+///
+/// The registration's [`PoolKey::UniswapV4`] id must equal [`pool_id`](Self::pool_id);
+/// the adapter fails closed otherwise. Only hookless pools (`hooks == 0`) are
+/// supported: a hook can run arbitrary code around every swap and liquidity change,
+/// so neither the storage-only cold start nor event replay would be exact.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UniswapV4Metadata {
+    /// The `PoolManager` holding the pool's state.
+    pub pool_manager: Option<Address>,
+    /// `PoolKey.currency0`; `Address::ZERO` is the chain's native currency.
+    pub currency0: Option<Address>,
+    /// `PoolKey.currency1`.
+    pub currency1: Option<Address>,
+    /// `PoolKey.fee` in hundredths of a bip (e.g. `500` = 0.05%).
+    pub fee: Option<u32>,
+    /// `PoolKey.tickSpacing`.
+    pub tick_spacing: Option<i32>,
+    /// `PoolKey.hooks`.
+    pub hooks: Address,
+    /// Per-pool `V4Quoter`; falls back to [`SimConfig::v4_quoter`](super::SimConfig::v4_quoter).
+    pub quoter: Option<Address>,
+    /// ERC-20 that stands in for the native currency (e.g. WETH): reported by
+    /// [`ProtocolMetadata::tokens`] and accepted by `simulate_swap` in its place,
+    /// for executors that wrap and unwrap around the swap.
+    pub wrapped_native: Option<Address>,
+    /// Cold-start tick-bitmap warm radius in words; `None` uses the V3 default.
+    pub warm_word_radius: Option<i16>,
+    /// `PoolManager` slots the last cold start warmed for this pool.
+    pub warmed_slots: Vec<U256>,
+}
+
+impl UniswapV4Metadata {
+    /// Metadata for the pool `(currency0, currency1, fee, tick_spacing, hooks = 0)` in `pool_manager`.
+    pub fn new(
+        pool_manager: Address,
+        currency0: Address,
+        currency1: Address,
+        fee: u32,
+        tick_spacing: i32,
+    ) -> Self {
+        Self {
+            pool_manager: Some(pool_manager),
+            currency0: Some(currency0),
+            currency1: Some(currency1),
+            fee: Some(fee),
+            tick_spacing: Some(tick_spacing),
+            ..Self::default()
+        }
+    }
+
+    /// Set `PoolKey.hooks`.
+    pub fn with_hooks(mut self, hooks: Address) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Quote through this `V4Quoter` instead of [`SimConfig::v4_quoter`](super::SimConfig::v4_quoter).
+    pub fn with_quoter(mut self, quoter: Address) -> Self {
+        self.quoter = Some(quoter);
+        self
+    }
+
+    /// Report and accept `token` in place of the native currency.
+    pub fn with_wrapped_native(mut self, token: Address) -> Self {
+        self.wrapped_native = Some(token);
+        self
+    }
+
+    /// Set the cold-start tick-bitmap warm radius.
+    pub fn with_warm_word_radius(mut self, radius: i16) -> Self {
+        self.warm_word_radius = Some(radius);
+        self
+    }
+
+    /// `keccak256(abi.encode(PoolKey))`, or `None` while a key field is unknown.
+    pub fn pool_id(&self) -> Option<B256> {
+        let mut preimage = [0u8; 160];
+        preimage[12..32].copy_from_slice(self.currency0?.as_slice());
+        preimage[44..64].copy_from_slice(self.currency1?.as_slice());
+        preimage[64..96].copy_from_slice(&U256::from(self.fee?).to_be_bytes::<32>());
+        let tick_spacing = i64::from(self.tick_spacing?);
+        preimage[96..128].copy_from_slice(
+            &alloy_primitives::I256::try_from(tick_spacing)
+                .ok()?
+                .to_be_bytes::<32>(),
+        );
+        preimage[140..160].copy_from_slice(self.hooks.as_slice());
+        Some(alloy_primitives::keccak256(preimage))
+    }
+
+    /// The ERC-20 a router trades for `currency`: the wrapped native token for
+    /// `Address::ZERO` when one is configured, the currency itself otherwise.
+    pub fn token(&self, currency: Option<Address>) -> Option<Address> {
+        let currency = currency?;
+        Some(match self.wrapped_native {
+            Some(wrapped) if currency.is_zero() => wrapped,
+            _ => currency,
+        })
+    }
+
+    /// The pool currency `token` trades as, or `None` if the pool does not hold it.
+    pub fn currency_of(&self, token: Address) -> Option<Address> {
+        [self.currency0, self.currency1]
+            .into_iter()
+            .flatten()
+            .find(|currency| *currency == token || self.token(Some(*currency)) == Some(token))
+    }
+
+    /// The `V4Quoter` this pool quotes through.
+    pub fn quote_target(&self, config: &SimConfig) -> Address {
+        self.quoter.unwrap_or(config.v4_quoter)
     }
 }
 

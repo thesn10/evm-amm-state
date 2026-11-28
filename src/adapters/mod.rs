@@ -78,6 +78,9 @@ pub mod uniswap_v2;
 /// canonical transaction evidence.
 #[cfg(feature = "uniswap-v3")]
 pub mod uniswap_v3;
+/// Uniswap V4 adapter (hookless pools inside the singleton `PoolManager`).
+#[cfg(feature = "uniswap-v4")]
+pub mod uniswap_v4;
 #[cfg(feature = "uniswap-v3")]
 pub mod v3_sync;
 #[cfg(feature = "uniswap-v3")]
@@ -200,7 +203,7 @@ pub use types::{
     SlipstreamRuntimeFamily, SlipstreamSnapshotIdentity, SlipstreamSwapFeeEvidence,
     SlipstreamUnstakedFeeEvaluation, SlipstreamUnstakedFeeEvaluationError,
     SlipstreamUnstakedFeeProof, SlipstreamUnstakedFeeProofKind, SolidlyPoolVariant,
-    SolidlyV2Metadata, UniswapV2Metadata, UnsupportedReason, UpdateQuality,
+    SolidlyV2Metadata, UniswapV2Metadata, UniswapV4Metadata, UnsupportedReason, UpdateQuality,
     V3LiquidityTransitionCapability, V3Metadata, V3QuoterKind, V3SwapTransitionCapability,
     V3TransitionError,
 };
@@ -215,3 +218,5 @@ pub use solidly_v2::SolidlyV2Adapter;
 pub use uniswap_v2::UniswapV2Adapter;
 #[cfg(feature = "uniswap-v3")]
 pub use uniswap_v3::ConcentratedLiquidityAdapter;
+#[cfg(feature = "uniswap-v4")]
+pub use uniswap_v4::UniswapV4Adapter;

@@ -20,6 +20,10 @@
 //!   the router (mainnet default, override).
 //! - **Balancer V2:** `Vault.queryBatchSwap(GIVEN_IN, swaps, assets, funds)`.
 //!   Target = the pool's vault (from `BalancerV2Metadata.vault`).
+//! - **Uniswap V4:** `V4Quoter.quoteExactInputSingle((poolKey, zeroForOne,
+//!   exactAmount, hookData))`. Target = the V4Quoter (mainnet default,
+//!   per-pool/chain override); it unlocks the pool's `PoolManager`, swaps and
+//!   reverts with the result.
 //!
 //! The quote contract's bytecode must be reachable: lazily fetched against a
 //! live backend, or installed as a fixture for offline tests. An eager
@@ -141,7 +145,7 @@ impl std::error::Error for SimError {
 
 /// Resolved quote-target addresses for swap simulation.
 ///
-/// Defaults to the canonical Ethereum-mainnet QuoterV2 and UniswapV2Router02.
+/// Defaults to the canonical Ethereum-mainnet QuoterV2, UniswapV2Router02 and V4Quoter.
 /// Per-pool/chain overrides are applied with the `with_*` builders. The Balancer
 /// vault is *not* configured here — it is the pool's own vault
 /// (`BalancerV2Metadata.vault`), resolved per-pool at quote time.
@@ -152,6 +156,8 @@ pub struct SimConfig {
     pub v3_quoter: Address,
     /// Uniswap V2 `UniswapV2Router02` quote target.
     pub v2_router: Address,
+    /// Uniswap V4 `V4Quoter` quote target.
+    pub v4_quoter: Address,
     /// The `msg.sender` (`from`) each quote call runs as. Defaults to
     /// [`Address::ZERO`]; override for the rare quoter/router that gates its
     /// output on the caller. Threaded into [`quote_via_call_from`] by every
@@ -179,11 +185,15 @@ pub const MAINNET_V3_QUOTER_V2: Address = address!("61fFE014bA17989E743c5F6cB21b
 /// Ethereum-mainnet `UniswapV2Router02`.
 pub const MAINNET_V2_ROUTER_02: Address = address!("7a250d5630B4cF539739dF2C5dAcb4c659F2488D");
 
+/// Ethereum-mainnet Uniswap V4 `V4Quoter`.
+pub const MAINNET_V4_QUOTER: Address = address!("52f0e24d1c21c8a0cb1e5a5dd6198556bd9e1203");
+
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
             v3_quoter: MAINNET_V3_QUOTER_V2,
             v2_router: MAINNET_V2_ROUTER_02,
+            v4_quoter: MAINNET_V4_QUOTER,
             from: Address::ZERO,
             gas_price: None,
         }
@@ -201,6 +211,12 @@ impl SimConfig {
     /// Override the Uniswap V2 Router02 target.
     pub fn with_v2_router(mut self, router: Address) -> Self {
         self.v2_router = router;
+        self
+    }
+
+    /// Override the Uniswap V4 `V4Quoter` target.
+    pub fn with_v4_quoter(mut self, quoter: Address) -> Self {
+        self.v4_quoter = quoter;
         self
     }
 

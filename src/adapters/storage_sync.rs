@@ -342,8 +342,9 @@ pub fn storage_sync_spec_for_pool(
         ProtocolId::UniswapV3 | ProtocolId::PancakeV3 | ProtocolId::Slipstream => {
             Err(StorageSyncError::UnsupportedProtocol(pool.protocol()))
         }
+        ProtocolId::UniswapV4 => Err(StorageSyncError::UnsupportedProtocol(pool.protocol())),
         #[cfg(feature = "experimental-protocols")]
-        ProtocolId::BalancerV3 | ProtocolId::Erc4626 | ProtocolId::UniswapV4 => {
+        ProtocolId::BalancerV3 | ProtocolId::Erc4626 => {
             Err(StorageSyncError::UnsupportedProtocol(pool.protocol()))
         }
         ProtocolId::Custom(_) => Err(StorageSyncError::UnsupportedProtocol(pool.protocol())),
