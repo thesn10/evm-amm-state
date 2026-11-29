@@ -9,10 +9,10 @@ use evm_amm_state::alloy_consensus::Header as ConsensusHeader;
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
 #[cfg(feature = "alloy2")]
 use alloy2_json_rpc::{RequestPacket, ResponsePacket};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256, hex};
 use evm_amm_state::alloy_provider::{RootProvider, network::AnyNetwork};
 use evm_amm_state::alloy_rpc_client::RpcClient;
-use evm_amm_state::alloy_rpc_types_eth::{EIP1186AccountProofResponse, Header as RpcHeader};
+use evm_amm_state::alloy_rpc_types_eth::Header as RpcHeader;
 #[cfg(feature = "alloy1")]
 use alloy_transport::mock::{Asserter, MockTransport};
 #[cfg(feature = "alloy1")]
@@ -27,6 +27,7 @@ use evm_amm_state::adapters::{
     AmmRuntimeConfig, AmmRuntimeEventKind, AmmWorkClass, PoolKey, PoolRegistration,
     ProtocolMetadata, UniswapV2Adapter, UniswapV2Metadata, uniswap_v2_pair_runtime_code_hash,
 };
+use evm_fork_cache::bulk_storage::ACCOUNT_FIELDS_EXTRACTOR_CODE;
 use evm_fork_cache::cache::EvmCache;
 use tower::Service;
 
@@ -70,9 +71,14 @@ impl Service<RequestPacket> for GatedMockTransport {
 
     fn call(&mut self, request: RequestPacket) -> Self::Future {
         let methods: Vec<_> = request.method_names().map(str::to_owned).collect();
-        let should_gate = methods
-            .iter()
-            .any(|method| method == "eth_call" || method == "eth_getStorageAt");
+        let should_gate = request.requests().iter().any(|request| {
+            matches!(request.method(), "eth_call" | "eth_getStorageAt")
+                && !request.params().is_some_and(|params| {
+                    params
+                        .get()
+                        .contains(&hex::encode(ACCOUNT_FIELDS_EXTRACTOR_CODE))
+                })
+        });
         self.methods
             .lock()
             .expect("method log lock")
@@ -150,16 +156,10 @@ fn encoded_v2_state(seed: u64) -> Bytes {
     bytes.into()
 }
 
-fn v2_proof(address: Address) -> EIP1186AccountProofResponse {
-    EIP1186AccountProofResponse {
-        address,
-        balance: U256::ZERO,
-        code_hash: uniswap_v2_pair_runtime_code_hash(),
-        nonce: 1,
-        storage_hash: B256::repeat_byte(0x77),
-        account_proof: Vec::new(),
-        storage_proof: Vec::new(),
-    }
+fn v2_account_fields() -> Bytes {
+    let mut bytes = U256::ZERO.to_be_bytes::<32>().to_vec();
+    bytes.extend_from_slice(uniswap_v2_pair_runtime_code_hash().as_slice());
+    bytes.into()
 }
 
 async fn wait_for_method(transport: &GatedMockTransport, method: &str) -> Result<()> {
@@ -183,9 +183,9 @@ async fn focused_work_overtakes_queued_bootstrap_work() -> Result<()> {
             let second = Address::repeat_byte(0x32);
             let focused = Address::repeat_byte(0x33);
             let assertions = Asserter::new();
-            for (address, seed) in [(first, 10), (focused, 20), (second, 30)] {
+            for seed in [10, 20, 30] {
                 assertions.push_success(&encoded_v2_state(seed));
-                assertions.push_success(&v2_proof(address));
+                assertions.push_success(&v2_account_fields());
             }
             let transport = GatedMockTransport::new(assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
