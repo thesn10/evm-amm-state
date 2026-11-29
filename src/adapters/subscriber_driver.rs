@@ -2302,9 +2302,7 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, Log as PrimitiveLog, U256, keccak256};
     use alloy_provider::{ProviderBuilder, RootProvider, network::AnyNetwork};
     use alloy_rpc_client::RpcClient;
-    use alloy_rpc_types_eth::{
-        Block, EIP1186AccountProofResponse, Filter, Header as RpcHeader, Log as RpcLog,
-    };
+    use alloy_rpc_types_eth::{Block, Filter, Header as RpcHeader, Log as RpcLog};
     use alloy_transport::mock::Asserter;
     use anyhow::Result;
     use evm_fork_cache::cache::EvmCache;
@@ -2491,16 +2489,11 @@ mod tests {
         encoded.into()
     }
 
-    fn v2_account_proof(address: Address) -> EIP1186AccountProofResponse {
-        EIP1186AccountProofResponse {
-            address,
-            balance: U256::ZERO,
-            code_hash: uniswap_v2_pair_runtime_code_hash(),
-            nonce: 1,
-            storage_hash: B256::repeat_byte(0x77),
-            account_proof: Vec::new(),
-            storage_proof: Vec::new(),
-        }
+    fn v2_account_fields() -> Bytes {
+        encoded_words([
+            U256::ZERO,
+            U256::from_be_bytes(uniswap_v2_pair_runtime_code_hash().0),
+        ])
     }
 
     fn factory_batch(
@@ -2933,7 +2926,7 @@ mod tests {
                     U256::from_be_slice(token1.as_slice()),
                     U256::from(77) | (U256::from(88) << 112),
                 ]));
-                hydration.push_success(&v2_account_proof(pool));
+                hydration.push_success(&v2_account_fields());
                 let worker_provider = RootProvider::<AnyNetwork>::new(RpcClient::mocked(hydration));
                 let worker = runtime
                     .attach_cold_start_worker(worker_provider, AmmColdStartWorkerConfig::default())

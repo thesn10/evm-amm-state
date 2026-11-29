@@ -20,7 +20,7 @@ use alloy_network::Ethereum;
 use alloy_primitives::{Address, B256, Bytes, Log as PrimitiveLog, U256, hex, keccak256};
 use alloy_provider::{ProviderBuilder, RootProvider, network::AnyNetwork};
 use alloy_rpc_client::RpcClient;
-use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Header as RpcHeader, Log as RpcLog};
+use alloy_rpc_types_eth::{Header as RpcHeader, Log as RpcLog};
 use alloy_transport::mock::{Asserter, MockTransport};
 use alloy_transport::{TransportError, TransportFut};
 use anyhow::Result;
@@ -51,7 +51,7 @@ fn discovery_options_preserve_candidate_limit() {
     assert_eq!(options.max_candidates(), Some(7));
 }
 use evm_fork_cache::StateUpdate as ForkStateUpdate;
-use evm_fork_cache::bulk_storage::pack_slots_calldata;
+use evm_fork_cache::bulk_storage::{ACCOUNT_FIELDS_EXTRACTOR_CODE, pack_slots_calldata};
 use evm_fork_cache::cache::{EvmCache, EvmOverlay};
 use evm_fork_cache::reactive::{
     AlloySubscriber, BlockRef, ChainStatus, DeliveryScope, FlashblockIngressTiming, FlashblockRef,
@@ -105,9 +105,12 @@ impl Service<RequestPacket> for GatedMockTransport {
     }
 
     fn call(&mut self, request: RequestPacket) -> Self::Future {
-        let should_gate = request
-            .method_names()
-            .any(|method| self.gated_methods.contains(&method));
+        let should_gate = request.requests().iter().any(|request| {
+            self.gated_methods.contains(&request.method())
+                && !request
+                    .params()
+                    .is_some_and(|params| is_account_fields_call(params.get()))
+        });
         self.requests
             .lock()
             .expect("request log lock")
@@ -132,6 +135,10 @@ impl Service<RequestPacket> for GatedMockTransport {
             inner.call(request).await
         })
     }
+}
+
+fn is_account_fields_call(params: &str) -> bool {
+    params.contains(&hex::encode(ACCOUNT_FIELDS_EXTRACTOR_CODE))
 }
 
 async fn setup_cache() -> EvmCache {
@@ -373,16 +380,11 @@ fn encoded_words(words: impl IntoIterator<Item = U256>) -> Bytes {
     encoded.into()
 }
 
-fn v2_account_proof(address: Address) -> EIP1186AccountProofResponse {
-    EIP1186AccountProofResponse {
-        address,
-        balance: U256::ZERO,
-        code_hash: uniswap_v2_pair_runtime_code_hash(),
-        nonce: 1,
-        storage_hash: B256::repeat_byte(0x77),
-        account_proof: Vec::new(),
-        storage_proof: Vec::new(),
-    }
+fn v2_account_fields() -> Bytes {
+    encoded_words([
+        U256::ZERO,
+        U256::from_be_bytes(uniswap_v2_pair_runtime_code_hash().0),
+    ])
 }
 
 fn canonical_log_batch(
@@ -2107,7 +2109,7 @@ async fn connector_discovery_streams_each_found_pool_into_cold_start() -> Result
                 U256::from_be_slice(connector.as_slice()),
                 U256::from(55) | (U256::from(66) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::mocked(assertions));
             let worker = runtime
                 .attach_cold_start_worker(
@@ -2218,7 +2220,7 @@ async fn orphaned_query_registration_stays_available_until_revalidation_rejects_
                 U256::from_be_slice(connector.as_slice()),
                 U256::from(12) | (U256::from(13) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             assertions.push_success(&pack_slots_calldata(&[U256::ZERO]));
             assertions.push_success(&pack_slots_calldata(&[U256::from_be_slice(
                 pool.as_slice(),
@@ -2228,7 +2230,7 @@ async fn orphaned_query_registration_stays_available_until_revalidation_rejects_
                 U256::from_be_slice(connector.as_slice()),
                 U256::from(14) | (U256::from(15) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::gating(assertions, vec!["eth_getStorageAt"]);
             transport.release_one();
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
@@ -2412,7 +2414,7 @@ async fn duplicate_query_evidence_survives_one_watcher_removal_and_fences_the_la
                 U256::from_be_slice(connector.as_slice()),
                 U256::from(21) | (U256::from(22) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             assertions.push_success(&pack_slots_calldata(&[U256::from_be_slice(
                 pool.as_slice(),
             )]));
@@ -2544,7 +2546,7 @@ async fn watcher_removal_cancels_a_handed_off_pool_hydration() -> Result<()> {
                 U256::from_be_slice(connector.as_slice()),
                 U256::from(9) | (U256::from(10) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let worker = runtime
@@ -2637,7 +2639,7 @@ async fn factory_creation_event_queues_the_pool_after_its_block_commits() -> Res
                 U256::from_be_slice(token1.as_slice()),
                 U256::from(77) | (U256::from(88) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions);
             transport.release_one();
             transport.release_one();
@@ -2845,7 +2847,7 @@ async fn reorg_cancels_factory_hydration_supported_only_by_the_dropped_log() -> 
                 U256::from_be_slice(token1.as_slice()),
                 U256::from(77) | (U256::from(88) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let worker = runtime
@@ -2947,7 +2949,7 @@ async fn reorg_keeps_scheduled_hydration_with_independent_stable_evidence() -> R
                 U256::from_be_slice(token1.as_slice()),
                 U256::from(77) | (U256::from(88) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let worker = runtime
@@ -3142,7 +3144,7 @@ async fn queued_one_shot_cold_start_returns_immediately_and_publishes_in_backgro
                 U256::from_be_slice(Address::repeat_byte(0xa3).as_slice()),
                 U256::from(11) | (U256::from(22) << 112),
             ]));
-            provider_assertions.push_success(&v2_account_proof(pool));
+            provider_assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(provider_assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let _worker = runtime
@@ -3282,7 +3284,7 @@ async fn resumable_fallback_merges_incomplete_v2_metadata_and_publishes() -> Res
             let token0 = Address::repeat_byte(0xb0);
             let token1 = Address::repeat_byte(0xb1);
             let assertions = Asserter::new();
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             assertions.push_success(&encoded_words([
                 U256::from_be_slice(token0.as_slice()),
                 U256::from_be_slice(token1.as_slice()),
@@ -3348,7 +3350,7 @@ async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_fai
                 U256::from_be_slice(Address::repeat_byte(0xa1).as_slice()),
                 U256::from(33) | (U256::from(44) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions.clone());
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let worker = runtime
@@ -3401,24 +3403,28 @@ async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_fai
             let call = transport
                 .requests()
                 .into_iter()
-                .find(|(method, _)| method == "eth_call")
+                .find(|(method, params)| method == "eth_call" && !is_account_fields_call(params))
                 .expect("hash-pinned storage request");
             assert!(call.1.contains(&format!("{:#x}", block_hash(500))));
             assert!(call.1.contains("\"requireCanonical\":true"));
-            let proof = transport
+            let account_fields = transport
                 .requests()
                 .into_iter()
-                .find(|(method, _)| method == "eth_getProof")
-                .expect("hash-pinned account proof request");
-            assert!(proof.1.contains(&format!("{:#x}", block_hash(500))));
-            assert!(proof.1.contains("\"requireCanonical\":true"));
+                .find(|(method, params)| method == "eth_call" && is_account_fields_call(params))
+                .expect("hash-pinned account fields request");
+            assert!(
+                account_fields
+                    .1
+                    .contains(&format!("{:#x}", block_hash(500)))
+            );
+            assert!(account_fields.1.contains("\"requireCanonical\":true"));
 
             assertions.push_success(&encoded_words([
                 U256::from_be_slice(Address::repeat_byte(0xa0).as_slice()),
                 U256::from_be_slice(Address::repeat_byte(0xa1).as_slice()),
                 U256::from(33) | (U256::from(44) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let retry = runtime
                 .queue_cold_start(
                     vec![complete_v2_registration(pool)],
@@ -3443,10 +3449,14 @@ async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_fai
             );
             let requests = transport.requests();
             assert!(requests.iter().any(|(method, params)| {
-                method == "eth_call" && params.contains(&format!("{:#x}", block_hash(501)))
+                method == "eth_call"
+                    && !is_account_fields_call(params)
+                    && params.contains(&format!("{:#x}", block_hash(501)))
             }));
             assert!(requests.iter().any(|(method, params)| {
-                method == "eth_getProof" && params.contains(&format!("{:#x}", block_hash(501)))
+                method == "eth_call"
+                    && is_account_fields_call(params)
+                    && params.contains(&format!("{:#x}", block_hash(501)))
             }));
 
             worker.shutdown();
@@ -3480,7 +3490,7 @@ async fn live_batch_round_trip_p99_stays_below_gate_during_blocked_bootstrap() -
                 U256::from_be_slice(Address::repeat_byte(0xa1).as_slice()),
                 U256::from(33) | (U256::from(44) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let worker = runtime
@@ -3586,7 +3596,7 @@ async fn cancelled_cold_start_tombstones_generation_and_rejects_late_result() ->
                 U256::from_be_slice(Address::repeat_byte(0xa1).as_slice()),
                 U256::from(55) | (U256::from(66) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let worker = runtime
@@ -3661,7 +3671,7 @@ async fn adapter_removal_cancels_pending_cold_start_before_replacement_generatio
                 U256::from_be_slice(Address::repeat_byte(0xa1).as_slice()),
                 U256::from(55) | (U256::from(66) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let transport = GatedMockTransport::new(assertions);
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport.clone(), true));
             let worker = runtime
@@ -3813,7 +3823,7 @@ async fn lazy_cold_start_publishes_then_runs_deferred_slots_at_capacity_one() ->
             let reserves = U256::from(41) | (U256::from(42) << 112);
             let assertions = Asserter::new();
             assertions.push_failure_msg("force exact-hash storage fallback");
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             assertions.push_success(&reserves);
             assertions.push_success(&encoded_words([
                 U256::from_be_slice(token0.as_slice()),
@@ -3900,7 +3910,7 @@ async fn mixed_deferred_refresh_chains_its_remaining_slot_patch() -> Result<()> 
                 U256::from_be_slice(token1.as_slice()),
                 U256::from(51) | (U256::from(52) << 112),
             ]));
-            assertions.push_success(&v2_account_proof(pool));
+            assertions.push_success(&v2_account_fields());
             let patched_token0 = U256::from(999);
             assertions.push_success(&encoded_words([patched_token0]));
             let provider = RootProvider::<AnyNetwork>::new(RpcClient::mocked(assertions));
