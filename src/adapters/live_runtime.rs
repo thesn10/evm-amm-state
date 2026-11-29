@@ -5665,7 +5665,10 @@ impl AmmRuntimeActor {
         let should_retry = if stale_baseline {
             true
         } else if transient_rpc {
-            let attempts = self.cold_start_retries.entry(pool.key().clone()).or_insert(0);
+            let attempts = self
+                .cold_start_retries
+                .entry(pool.key().clone())
+                .or_insert(0);
             if *attempts < MAX_TRANSIENT_COLD_START_RETRIES {
                 *attempts += 1;
                 true

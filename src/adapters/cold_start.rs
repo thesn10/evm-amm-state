@@ -1122,7 +1122,9 @@ where
         .await;
         fetched
             .into_iter()
-            .map(|(address, slot, result)| result.map(|value| (address, slot, value)).map_err(|_| ()))
+            .map(|(address, slot, result)| {
+                result.map(|value| (address, slot, value)).map_err(|_| ())
+            })
             .collect::<Result<Vec<_>, _>>()
     };
     let (fast, external_slots, verified_targets) = tokio::join!(
