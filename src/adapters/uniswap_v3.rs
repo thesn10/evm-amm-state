@@ -23,9 +23,10 @@ use super::v3_transition::{
     DecodedObservationGrowth, DecodedSwap, derive_slipstream_liquidity,
     derive_slipstream_observation_growth, derive_slipstream_swap,
     derive_uniswap_v3_collect_protocol, derive_uniswap_v3_flash, derive_uniswap_v3_liquidity,
-    derive_uniswap_v3_observation_growth, derive_uniswap_v3_set_fee_protocol,
-    derive_uniswap_v3_swap, infer_slipstream_swap_fee, reviewed_slipstream_family_for_pool,
-    slipstream_gauge_fees_slot, uniswap_v3_position_slots, validate_reviewed_slipstream_event,
+    derive_uniswap_v3_observation_growth, derive_uniswap_v3_oracle_liquidity,
+    derive_uniswap_v3_oracle_swap, derive_uniswap_v3_set_fee_protocol, derive_uniswap_v3_swap,
+    infer_slipstream_swap_fee, reviewed_slipstream_family_for_pool, slipstream_gauge_fees_slot,
+    uniswap_v3_position_slots, validate_reviewed_slipstream_event,
 };
 use super::{
     AdapterCache, AdapterEvent, AdapterEventContext, AdapterEventError, AdapterEventKind,
@@ -3522,6 +3523,60 @@ fn int24_from_word(word: U256) -> i32 {
         (raw | 0xFF00_0000) as i32
     } else {
         raw as i32
+    }
+}
+
+/// Topics that move a canonical Uniswap V3 pool's oracle surface (`slot0`, `liquidity`, ring).
+pub(super) fn v3_oracle_topics() -> Vec<B256> {
+    vec![
+        Swap::SIGNATURE_HASH,
+        Mint::SIGNATURE_HASH,
+        Burn::SIGNATURE_HASH,
+        IncreaseObservationCardinalityNext::SIGNATURE_HASH,
+        SetFeeProtocol::SIGNATURE_HASH,
+    ]
+}
+
+/// The exact oracle-surface writes of `log`, emitted by the canonical Uniswap V3 pool `address`;
+/// empty for an event that leaves the surface alone.
+pub(super) fn derive_v3_oracle_log(
+    address: Address,
+    log: &Log,
+    view: &dyn StateView,
+    context: &AdapterEventContext,
+) -> Result<Vec<StateUpdate>, AdapterEventError> {
+    let layout = V3StorageLayout::uniswap(1);
+    let topic0 = log.topics().first().copied().unwrap_or_default();
+    if topic0 == Swap::SIGNATURE_HASH {
+        Swap::decode_log_data_validate(&log.data)
+            .map_err(|_| AdapterEventError::MalformedLog("malformed V3 Swap log"))?;
+        derive_uniswap_v3_oracle_swap(address, decode_swap_body(log)?, view, context)
+    } else if topic0 == Mint::SIGNATURE_HASH || topic0 == Burn::SIGNATURE_HASH {
+        let is_mint = topic0 == Mint::SIGNATURE_HASH;
+        let valid = if is_mint {
+            Mint::decode_log_data_validate(&log.data).is_ok()
+        } else {
+            Burn::decode_log_data_validate(&log.data).is_ok()
+        };
+        if !valid {
+            return Err(AdapterEventError::MalformedLog(
+                "malformed V3 Mint/Burn log",
+            ));
+        }
+        derive_uniswap_v3_oracle_liquidity(
+            address,
+            decode_liquidity_body(log, is_mint)?,
+            view,
+            context,
+        )
+    } else if topic0 == IncreaseObservationCardinalityNext::SIGNATURE_HASH {
+        let event = decode_observation_growth_body(log)?;
+        derive_uniswap_v3_observation_growth(address, layout, event, view, context)
+    } else if topic0 == SetFeeProtocol::SIGNATURE_HASH {
+        let event = decode_fee_protocol_body(log)?;
+        derive_uniswap_v3_set_fee_protocol(address, layout, event, view, context)
+    } else {
+        Ok(Vec::new())
     }
 }
 

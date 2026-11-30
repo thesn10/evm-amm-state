@@ -41,12 +41,15 @@ use super::curve_discovery::CurvePoolFactory;
 use super::factory::{FactoryConfig, PoolFactory};
 use super::sim::{SimConfig, SimError, SwapQuote, get_dyCall, quote_via_call_from};
 use super::{
-    AdapterCache, AdapterEvent, AdapterEventError, AdapterEventKind, AdapterEventResult,
-    AmmAdapter, ColdStartOutcome, ColdStartPolicy, ColdStartReport, CurveMetadata, CurveVariant,
-    EventSource, PoolRegistration, PoolStateDependencies, PoolStatus, ProtocolId, ProtocolMetadata,
-    RepairAction, SlotChange, StateSlot, StateView, UnsupportedReason, UpdateQuality,
+    AdapterCache, AdapterEvent, AdapterEventContext, AdapterEventError, AdapterEventKind,
+    AdapterEventResult, AdapterRegistry, AmmAdapter, ColdStartOutcome, ColdStartPolicy,
+    ColdStartReport, CurveMetadata, CurveVariant, EventSource, PoolKey, PoolRegistration,
+    PoolStateDependencies, PoolStatus, ProtocolId, ProtocolMetadata, RepairAction, SlotChange,
+    StateSlot, StateView, UnsupportedReason, UpdateQuality,
 };
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod v3_oracle;
 
 use alloy_primitives::{Address, B256, Bytes, Log, U256, keccak256};
 use alloy_sol_types::{SolCall, SolEvent};
@@ -299,7 +302,15 @@ impl AmmAdapter for CurveAdapter {
             .address()
             .map(|address| EventSource::direct(address, curve_event_topics(n_coins, variant)))
             .into_iter()
+            .chain(v3_oracle::event_sources(pool))
             .collect()
+    }
+
+    fn route_log(&self, log: &Log, registry: &AdapterRegistry) -> Option<PoolKey> {
+        registry
+            .route_log_generic(log)
+            .map(|pool| pool.key.clone())
+            .or_else(|| v3_oracle::route(log, registry))
     }
 
     fn state_dependencies(&self, pool: &PoolRegistration) -> PoolStateDependencies {
@@ -349,21 +360,9 @@ impl AmmAdapter for CurveAdapter {
         // non-empty `discovered_slots` means the read-set is already known (a
         // prior discovery / trace / registry), so the planner runs a verify-only
         // fast path instead of rediscovering — see [`CurveColdStartPlanner`].
-        let (coins, variant, known_slots, known_external_slots, code_seed) = match &pool.metadata {
-            ProtocolMetadata::Curve(metadata) => (
-                metadata.coins.clone(),
-                metadata.variant,
-                metadata.discovered_slots.clone(),
-                metadata.external_slots.clone(),
-                metadata.code_seed.clone(),
-            ),
-            _ => (
-                Vec::new(),
-                CurveVariant::StableSwap,
-                Vec::new(),
-                Vec::new(),
-                None,
-            ),
+        let metadata = match &pool.metadata {
+            ProtocolMetadata::Curve(metadata) => metadata.clone(),
+            _ => CurveMetadata::default(),
         };
         let known_accounts: Vec<Address> = pool
             .state_addresses
@@ -374,12 +373,8 @@ impl AmmAdapter for CurveAdapter {
 
         Ok(Box::new(CurveColdStartPlanner::new(
             address,
-            coins,
-            variant,
-            known_slots,
-            known_external_slots,
+            metadata,
             known_accounts,
-            code_seed,
             policy,
         )))
     }
@@ -438,12 +433,26 @@ impl AmmAdapter for CurveAdapter {
         targets
     }
 
+    fn decode_event_with_context(
+        &self,
+        pool: &PoolRegistration,
+        log: &Log,
+        view: &dyn StateView,
+        context: &AdapterEventContext,
+    ) -> AdapterEventResult {
+        v3_oracle::decode(pool, log, view, Some(context))
+            .unwrap_or_else(|| self.decode_event(pool, log, view))
+    }
+
     fn decode_event(
         &self,
         pool: &PoolRegistration,
         log: &Log,
-        _view: &dyn StateView,
+        view: &dyn StateView,
     ) -> AdapterEventResult {
+        if let Some(oracle_event) = v3_oracle::decode(pool, log, view, None) {
+            return oracle_event;
+        }
         let Some(topic0) = log.topics().first().copied() else {
             return AdapterEventResult::ignored();
         };
@@ -647,8 +656,11 @@ impl AmmAdapter for CurveAdapter {
 enum CurvePhase {
     /// Round 1 ran the `get_dy` discover call; classify its result next.
     Discover,
-    /// Round 2 verified the discovered slots; the next `on_results` is done.
+    /// Round 2 verified the discovered slots; the next `on_results` sizes the
+    /// V3 oracle rings, if any, or is done.
     Verify,
+    /// Round 3 verified the V3 oracle rings; the next `on_results` is done.
+    Ring,
 }
 
 /// Why a Curve cold start could not reach `Ready`.
@@ -718,18 +730,17 @@ struct CurveColdStartPlanner {
     /// How many of round 1's discover calls are `get_dy` probes; the
     /// `balances(i)` reads follow them.
     probe_count: usize,
+    /// Uniswap V3 pools whose oracle the pool reads, warmed as a whole surface.
+    v3_oracles: Vec<Address>,
+    /// The slots the current verify round fetches.
+    round: Vec<(Address, U256)>,
 }
 
 impl CurveColdStartPlanner {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         pool: Address,
-        coins: Vec<Address>,
-        variant: CurveVariant,
-        known_slots: Vec<U256>,
-        known_external_slots: Vec<(Address, U256)>,
+        metadata: CurveMetadata,
         known_accounts: Vec<Address>,
-        code_seed: Option<Bytes>,
         policy: ColdStartPolicy,
     ) -> Self {
         // A pre-populated read-set selects the verify-only fast path: start in
@@ -737,17 +748,23 @@ impl CurveColdStartPlanner {
         // external helper accounts such as StableSwap-NG `MATH`/oracle contracts),
         // so `initial_plan` emits a single verify round (no discover call) and
         // `finish` persists them. An empty read-set keeps the discover→verify default.
-        let mut verified_slots: Vec<(Address, U256)> = known_slots
-            .into_iter()
-            .map(|slot| (pool, slot))
+        let known: Vec<(Address, U256)> = metadata
+            .discovered_slots
+            .iter()
+            .map(|slot| (pool, *slot))
             .chain(
-                known_external_slots
-                    .into_iter()
+                metadata
+                    .external_slots
+                    .iter()
+                    .copied()
                     .filter(|(addr, _)| !addr.is_zero()),
             )
             .collect();
-        verified_slots.sort_unstable();
-        verified_slots.dedup();
+        let verified_slots = if known.is_empty() {
+            known
+        } else {
+            v3_oracle::surface_heads(known, &metadata.v3_oracles)
+        };
 
         let (phase, discovered_accounts) = if verified_slots.is_empty() {
             (CurvePhase::Discover, Vec::new())
@@ -768,16 +785,18 @@ impl CurveColdStartPlanner {
         };
         Self {
             pool,
-            coins,
-            variant,
-            code_seed,
+            coins: metadata.coins,
+            variant: metadata.variant,
+            code_seed: metadata.code_seed,
             policy,
             phase,
             discovered_accounts,
+            round: verified_slots.clone(),
             verified_slots,
             changed_slots: Vec::new(),
             repair: None,
             probe_count: 0,
+            v3_oracles: metadata.v3_oracles,
         }
     }
 
@@ -933,7 +952,16 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
                     return ColdStartStep::Done;
                 }
 
+                self.v3_oracles = v3_oracle::oracles_in(
+                    &discovered
+                        .iter()
+                        .copied()
+                        .filter(|(address, _)| *address != self.pool)
+                        .collect::<Vec<_>>(),
+                );
+                let discovered = v3_oracle::surface_heads(discovered, &self.v3_oracles);
                 self.verified_slots = discovered.clone();
+                self.round = discovered.clone();
                 self.phase = CurvePhase::Verify;
                 ColdStartStep::Continue(ColdStartPlan {
                     accounts,
@@ -941,14 +969,14 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
                     ..Default::default()
                 })
             }
-            CurvePhase::Verify => {
+            CurvePhase::Verify | CurvePhase::Ring => {
                 // The discovered slots are the hot read-set. Source their verdict
                 // from the per-slot `SlotFetch` classification (like the Balancer
                 // / V2 / V3 planners) so an archive miss is not silently accepted
                 // as a warmed `Ready`. A genuine `Zero` is legitimate (a fresh /
                 // empty pool can hold a zero balance), so only an unfetchable /
                 // never-attempted slot forces a repair.
-                let any_unfetched = self.verified_slots.iter().any(|(address, slot)| {
+                let any_unfetched = self.round.iter().any(|(address, slot)| {
                     matches!(
                         results
                             .fetched
@@ -960,8 +988,20 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
                 });
                 if any_unfetched {
                     self.repair = Some(CurveRepair::BalancesUnfetched);
+                    return ColdStartStep::Done;
                 }
-                ColdStartStep::Done
+                if !matches!(self.phase, CurvePhase::Verify) || self.v3_oracles.is_empty() {
+                    return ColdStartStep::Done;
+                }
+
+                let rings = v3_oracle::rings(&self.v3_oracles, &results.fetched);
+                self.verified_slots.extend(rings.iter().copied());
+                self.round = rings.clone();
+                self.phase = CurvePhase::Ring;
+                ColdStartStep::Continue(ColdStartPlan {
+                    verify: rings,
+                    ..Default::default()
+                })
             }
         }
     }
@@ -1060,6 +1100,7 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
                     variant: self.variant,
                     // Preserve any caller-supplied bytecode seed across the run.
                     code_seed: self.code_seed.clone(),
+                    v3_oracles: self.v3_oracles.clone(),
                 });
                 pool.status = PoolStatus::Ready;
                 report.status = PoolStatus::Ready;

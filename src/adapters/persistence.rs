@@ -821,6 +821,7 @@ impl TryFrom<PersistedRegistration> for PoolRegistration {
                     external_slots: Vec::new(),
                     variant: variant.into(),
                     code_seed: code_seed.map(Into::into),
+                    v3_oracles: Vec::new(),
                 })
             }
             _ => {
