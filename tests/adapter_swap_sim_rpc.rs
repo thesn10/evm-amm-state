@@ -48,10 +48,10 @@ use anyhow::{Context, Result, anyhow};
 
 use evm_amm_state::adapters::storage::SolidlyStorageLayout;
 use evm_amm_state::adapters::{
-    AdapterRegistry, AmmAdapter, BalancerV2Adapter, BalancerV2Metadata, ColdStartPolicy,
-    ConcentratedLiquidityAdapter, CurveAdapter, CurveMetadata, CurveVariant, PoolKey,
-    PoolRegistration, ProtocolMetadata, SimConfig, SolidlyV2Adapter, SolidlyV2Metadata,
-    UniswapV2Adapter, UniswapV2Metadata, V3Metadata,
+    AdapterRegistry, AmmAdapter, BalancerV2Adapter, BalancerV2Metadata, ColdStartOutcome,
+    ColdStartPolicy, ConcentratedLiquidityAdapter, CurveAdapter, CurveMetadata, CurveVariant,
+    PoolKey, PoolRegistration, ProtocolMetadata, RepairAction, SimConfig, SolidlyV2Adapter,
+    SolidlyV2Metadata, UniswapV2Adapter, UniswapV2Metadata, V3Metadata,
 };
 use evm_fork_cache::cache::EvmCache;
 
@@ -867,6 +867,111 @@ async fn curve_tricrypto_ng_simulate_swap_matches_eth_call() -> Result<()> {
     assert_eq!(
         sim.amount_out, truth,
         "Tricrypto-NG sim amount_out must match eth_call get_dy"
+    );
+    Ok(())
+}
+
+/// A Tricrypto-NG pool with 18-decimal coins whose `get_dy` reverts for every
+/// pair at a 1e6-wei `dx` (block 25_162_071: `get_dy(0, 1, 1e6)` reverts,
+/// `get_dy(1, 0, 1e12)` = 40_316_307_267). Cold-start must still discover its
+/// read-set and quote like `eth_call`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires E2E_RPC_URL archive node; run with --ignored"]
+async fn curve_crypto_pool_reverting_on_a_tiny_dx_cold_starts() -> Result<()> {
+    let Some(url) = rpc_url() else {
+        eprintln!("E2E_RPC_URL unset; skipping");
+        return Ok(());
+    };
+    const BLOCK: u64 = 25_162_071;
+    const POOL: Address = address!("66da369fc5dbba0774da70546bd20f2b242cd34d");
+    let coins = vec![
+        address!("865377367054516e17014CcdED1e7d814EDC9ce4"),
+        address!("AD038Eb671c44b853887A7E32528FaB35dC5D710"),
+        address!("41D5D79431A913C4aE7d69a668ecdfE5fF9DFB68"),
+    ];
+    let amount_in = U256::from(1_000_000_000_000_u64);
+
+    let mut cache = fork_cache(&url, BLOCK).await?;
+    let registry = {
+        let mut r = AdapterRegistry::new();
+        r.register_adapter(Arc::new(CurveAdapter::default()))?;
+        r
+    };
+    let mut registration = PoolRegistration::new(PoolKey::Curve(POOL))
+        .with_state_address(POOL)
+        .with_metadata(ProtocolMetadata::Curve(
+            CurveMetadata::default()
+                .with_coins(coins.clone())
+                .with_variant(CurveVariant::CryptoSwapNG),
+        ));
+    let outcome = registry.cold_start(&mut registration, &mut cache, ColdStartPolicy::Eager)?;
+    assert!(
+        matches!(outcome, ColdStartOutcome::Ready(_)),
+        "cold-start must reach Ready, got {outcome:?}"
+    );
+
+    let sim = CurveAdapter::default()
+        .simulate_swap(
+            &registration,
+            &mut cache,
+            coins[1],
+            coins[0],
+            amount_in,
+            &SimConfig::default(),
+        )
+        .map_err(|e| anyhow!("curve crypto sim failed: {e}"))?;
+    let out = eth_call_at(
+        &url,
+        POOL,
+        Bytes::from(
+            CurveCryptoSwap::get_dyCall {
+                i: U256::from(1),
+                j: U256::ZERO,
+                dx: amount_in,
+            }
+            .abi_encode(),
+        ),
+        BLOCK,
+    )
+    .await?;
+    let truth = CurveCryptoSwap::get_dyCall::abi_decode_returns_validate(&out)?;
+    assert_eq!(sim.amount_out, truth);
+    Ok(())
+}
+
+/// A StableSwap pool drained to zero balances (block 25_143_345): its `get_dy`
+/// reverts, which must read as an empty pool (`PurgeSlots`), not as a failed
+/// discovery that asks for another cold-start.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires E2E_RPC_URL archive node; run with --ignored"]
+async fn drained_curve_pool_is_reported_empty() -> Result<()> {
+    let Some(url) = rpc_url() else {
+        eprintln!("E2E_RPC_URL unset; skipping");
+        return Ok(());
+    };
+    const BLOCK: u64 = 25_143_345;
+    const POOL: Address = address!("6fb1dca86aaa76af74e8532d764e6f8848010767");
+
+    let mut cache = fork_cache(&url, BLOCK).await?;
+    let registry = {
+        let mut r = AdapterRegistry::new();
+        r.register_adapter(Arc::new(CurveAdapter::default()))?;
+        r
+    };
+    let mut registration = PoolRegistration::new(PoolKey::Curve(POOL))
+        .with_state_address(POOL)
+        .with_metadata(ProtocolMetadata::Curve(
+            CurveMetadata::default()
+                .with_coins(vec![WETH, USDT])
+                .with_variant(CurveVariant::StableSwap),
+        ));
+    let outcome = registry.cold_start(&mut registration, &mut cache, ColdStartPolicy::Eager)?;
+    assert!(
+        matches!(
+            outcome,
+            ColdStartOutcome::NeedsRepair(_, RepairAction::PurgeSlots { address, .. }) if address == POOL
+        ),
+        "a drained pool must be reported empty, got {outcome:?}"
     );
     Ok(())
 }
