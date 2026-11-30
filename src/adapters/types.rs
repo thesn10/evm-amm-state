@@ -1776,6 +1776,10 @@ pub struct CurveMetadata {
     /// and verified once against on-chain code at cold-start. `None` (the
     /// default) lazily fetches the real code on first simulate.
     pub code_seed: Option<Bytes>,
+    /// Canonical Uniswap V3 pools whose oracle the pool's rate oracle reads through `observe()`.
+    /// Cold start warms their whole oracle surface and their logs keep it exact. Found by
+    /// discovery; pre-fill it with `external_slots` for a verify-only cold start.
+    pub v3_oracles: Vec<Address>,
 }
 
 impl CurveMetadata {
@@ -1807,6 +1811,21 @@ impl CurveMetadata {
     /// wrong seed is a latency question, never a correctness one.
     pub fn with_code_seed(mut self, code_seed: impl Into<Bytes>) -> Self {
         self.code_seed = Some(code_seed.into());
+        self
+    }
+
+    /// Set (replace) the external storage slots `get_dy` reads outside the pool.
+    pub fn with_external_slots(
+        mut self,
+        external_slots: impl IntoIterator<Item = (Address, U256)>,
+    ) -> Self {
+        self.external_slots = external_slots.into_iter().collect();
+        self
+    }
+
+    /// Set (replace) the Uniswap V3 pools whose oracle the pool reads.
+    pub fn with_v3_oracles(mut self, v3_oracles: impl IntoIterator<Item = Address>) -> Self {
+        self.v3_oracles = v3_oracles.into_iter().collect();
         self
     }
 }

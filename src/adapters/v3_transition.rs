@@ -1380,6 +1380,102 @@ pub(super) fn derive_uniswap_v3_observation_growth(
     Ok(updates)
 }
 
+/// The cells a canonical Uniswap V3 pool's `observe()` reads: `slot0`, `liquidity` and the
+/// observation ring up to `observationCardinalityNext`. Which ring cells a query reads depends on
+/// its time, so a consumer that quotes at an arbitrary time needs the whole ring.
+pub(super) fn uniswap_v3_oracle_slots(slot0_raw: U256) -> Vec<U256> {
+    let layout = V3StorageLayout::uniswap(1);
+    let ring = Slot0::decode(slot0_raw).observation_cardinality_next;
+    [layout.slot0_slot, layout.liquidity_slot]
+        .into_iter()
+        .chain((0..ring).map(|index| UNISWAP_V3_SURFACE.observations_base_slot + U256::from(index)))
+        .collect()
+}
+
+/// The oracle-surface writes of a canonical Uniswap V3 `Swap`: `Oracle.write` (only when the tick
+/// moves, with the parent tick and liquidity), then the swap's final price, tick and liquidity.
+pub(super) fn derive_uniswap_v3_oracle_swap(
+    address: Address,
+    swap: DecodedSwap,
+    state: &dyn StateView,
+    context: &AdapterEventContext,
+) -> Result<Vec<StateUpdate>, AdapterEventError> {
+    validate_context(context)?;
+    let layout = V3StorageLayout::uniswap(1);
+    if swap.sqrt_price_x96 > SLOT0_SQRT_MASK || swap.liquidity > WORD_128_MASK {
+        return Err(AdapterEventError::MalformedLog(
+            "V3 Swap final value exceeds its ABI width",
+        ));
+    }
+    let slot0 = Slot0::decode(required(state, address, layout.slot0_slot)?);
+    let liquidity = required(state, address, layout.liquidity_slot)?;
+
+    let (index, cardinality, write) = if slot0.tick == swap.tick {
+        (slot0.observation_index, slot0.observation_cardinality, None)
+    } else {
+        let (index, cardinality, write, _) = advance_oracle(
+            address,
+            UNISWAP_V3_SURFACE,
+            slot0,
+            liquidity,
+            state,
+            context,
+        )?;
+        (index, cardinality, write)
+    };
+
+    let final_slot0 = slot0.encode_final(swap.sqrt_price_x96, swap.tick, index, cardinality);
+    Ok([
+        StateUpdate::slot(address, layout.slot0_slot, final_slot0),
+        StateUpdate::slot(address, layout.liquidity_slot, swap.liquidity),
+    ]
+    .into_iter()
+    .chain(write.map(|(slot, value)| StateUpdate::slot(address, slot, value)))
+    .collect())
+}
+
+/// The oracle-surface writes of a canonical Uniswap V3 `Mint`/`Burn`: a nonzero in-range change
+/// writes the oracle with the parent liquidity, then moves the active liquidity.
+pub(super) fn derive_uniswap_v3_oracle_liquidity(
+    address: Address,
+    event: DecodedLiquidity,
+    state: &dyn StateView,
+    context: &AdapterEventContext,
+) -> Result<Vec<StateUpdate>, AdapterEventError> {
+    validate_context(context)?;
+    let layout = V3StorageLayout::uniswap(1);
+    let slot0 = Slot0::decode(required(state, address, layout.slot0_slot)?);
+    let in_range = slot0.tick >= event.tick_lower && slot0.tick < event.tick_upper;
+    if event.amount == 0 || !in_range {
+        return Ok(Vec::new());
+    }
+    let liquidity = required(state, address, layout.liquidity_slot)?;
+    let next_liquidity = if event.is_mint {
+        liquidity.checked_add(U256::from(event.amount))
+    } else {
+        liquidity.checked_sub(U256::from(event.amount))
+    }
+    .filter(|next| *next <= WORD_128_MASK)
+    .ok_or_else(|| arithmetic("active liquidity leaves uint128"))?;
+
+    let (index, cardinality, write, _) = advance_oracle(
+        address,
+        UNISWAP_V3_SURFACE,
+        slot0,
+        liquidity,
+        state,
+        context,
+    )?;
+    let final_slot0 = slot0.encode_final(slot0.sqrt_price_x96, slot0.tick, index, cardinality);
+    Ok([
+        StateUpdate::slot(address, layout.slot0_slot, final_slot0),
+        StateUpdate::slot(address, layout.liquidity_slot, next_liquidity),
+    ]
+    .into_iter()
+    .chain(write.map(|(slot, value)| StateUpdate::slot(address, slot, value)))
+    .collect())
+}
+
 /// Base slot of canonical Uniswap V3's `positions` mapping.
 const UNISWAP_V3_POSITIONS_SLOT: u8 = 7;
 
@@ -4306,5 +4402,111 @@ mod tests {
             update_value(&updates, FEE_GROWTH_1_SLOT),
             Some(mul_div(fee, Q128, liquidity).unwrap())
         );
+    }
+
+    fn oracle_slot0(tick: i32, index: u16, cardinality: u16) -> U256 {
+        sqrt_ratio_at_tick(tick).unwrap()
+            | (U256::from((tick as u32) & 0x00ff_ffff) << 160_usize)
+            | (U256::from(index) << 184_usize)
+            | (U256::from(cardinality) << 200_usize)
+            | (U256::from(cardinality) << 216_usize)
+            | (U256::from(1) << 240_usize)
+    }
+
+    fn oracle_state(tick: i32) -> TestState {
+        let mut state = TestState::default();
+        state.insert(U256::ZERO, oracle_slot0(tick, 0, 3));
+        state.insert(U256::from(4), U256::from(1_000_000_u64));
+        let first = Observation {
+            timestamp: 1_000,
+            tick_cumulative: 0,
+            seconds_per_liquidity_cumulative_x128: U256::ZERO,
+            initialized: true,
+        };
+        state.insert(OBSERVATIONS_BASE_SLOT, first.encode());
+        state
+    }
+
+    fn oracle_swap(tick: i32, liquidity: u64) -> DecodedSwap {
+        DecodedSwap {
+            amount0_negative: false,
+            amount0: U256::from(1),
+            amount1_negative: true,
+            amount1: U256::from(1),
+            sqrt_price_x96: sqrt_ratio_at_tick(tick).unwrap(),
+            liquidity: U256::from(liquidity),
+            tick,
+        }
+    }
+
+    #[test]
+    fn an_oracle_swap_that_moves_the_tick_writes_the_next_observation() {
+        let state = oracle_state(-10);
+
+        let updates =
+            derive_uniswap_v3_oracle_swap(POOL, oracle_swap(-20, 900_000), &state, &context(1_012))
+                .unwrap();
+
+        let written = Observation {
+            timestamp: 1_012,
+            tick_cumulative: -120,
+            seconds_per_liquidity_cumulative_x128: (U256::from(12) << 128_usize)
+                / U256::from(1_000_000_u64),
+            initialized: true,
+        };
+        assert_eq!(
+            updates,
+            vec![
+                StateUpdate::slot(POOL, U256::ZERO, oracle_slot0(-20, 1, 3)),
+                StateUpdate::slot(POOL, U256::from(4), U256::from(900_000_u64)),
+                StateUpdate::slot(
+                    POOL,
+                    OBSERVATIONS_BASE_SLOT + U256::from(1),
+                    written.encode()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_oracle_swap_within_its_tick_leaves_the_ring_alone() {
+        let state = oracle_state(-10);
+
+        let updates = derive_uniswap_v3_oracle_swap(
+            POOL,
+            oracle_swap(-10, 1_000_000),
+            &state,
+            &context(1_012),
+        )
+        .unwrap();
+
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates[0],
+            StateUpdate::slot(POOL, U256::ZERO, oracle_slot0(-10, 0, 3))
+        );
+    }
+
+    #[test]
+    fn liquidity_out_of_range_leaves_the_oracle_surface_alone() {
+        let state = oracle_state(-10);
+        let event = DecodedLiquidity {
+            tick_lower: 0,
+            tick_upper: 60,
+            amount: 5,
+            is_mint: true,
+        };
+
+        let updates =
+            derive_uniswap_v3_oracle_liquidity(POOL, event, &state, &context(1_012)).unwrap();
+
+        assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn the_oracle_surface_spans_the_ring_up_to_cardinality_next() {
+        let slots = uniswap_v3_oracle_slots(oracle_slot0(0, 0, 3));
+
+        assert_eq!(slots, [0, 4, 8, 9, 10].map(U256::from).to_vec());
     }
 }
