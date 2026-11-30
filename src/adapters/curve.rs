@@ -116,6 +116,31 @@ mod balance_abi {
     }
 }
 
+/// Getters of the amplification ramp. `get_dy` reads the `initial_*` values only while a
+/// ramp runs, so a read-set traced outside a ramp misses them; reading them directly
+/// captures their slots for every dialect (a getter a pool lacks reverts and is skipped).
+const RAMP_GETTERS: [&str; 8] = [
+    "initial_A()",
+    "future_A()",
+    "initial_A_time()",
+    "future_A_time()",
+    "initial_A_gamma()",
+    "future_A_gamma()",
+    "initial_A_gamma_time()",
+    "future_A_gamma_time()",
+];
+
+/// Ramp start and stop events of StableSwap (`RampA`, 2-arg `StopRampA`) and CryptoSwap
+/// (`RampAgamma`, 3-arg `StopRampA`); each rewrites the ramp slots.
+fn ramp_topics() -> [B256; 4] {
+    [
+        keccak256("RampA(uint256,uint256,uint256,uint256)"),
+        keccak256("StopRampA(uint256,uint256)"),
+        keccak256("RampAgamma(uint256,uint256,uint256,uint256,uint256,uint256)"),
+        keccak256("StopRampA(uint256,uint256,uint256)"),
+    ]
+}
+
 /// The `dx` amounts every cold-start discover pair is probed with.
 ///
 /// `get_dy` SLOADs the full balance set + amplification + fee unconditionally,
@@ -200,6 +225,12 @@ fn crypto_ng_add_liquidity_topic(n_coins: usize) -> B256 {
 /// the shared fees-array-less `RemoveLiquidity`, and `ClaimAdminFee` (routed
 /// because `claim_admin_fees` can move D/price_scale).
 fn curve_event_topics(n_coins: usize, variant: CurveVariant) -> Vec<B256> {
+    let mut topics = variant_event_topics(n_coins, variant);
+    topics.extend(ramp_topics());
+    topics
+}
+
+fn variant_event_topics(n_coins: usize, variant: CurveVariant) -> Vec<B256> {
     // 3-arg RemoveLiquidityOne (token_amount, coin_index, coin_amount): shared by
     // CryptoSwap v2 and StableSwap-NG.
     let remove_one_3arg = CurveCryptoSwapEvents::RemoveLiquidityOne::SIGNATURE_HASH;
@@ -473,6 +504,7 @@ impl AmmAdapter for CurveAdapter {
         // rather than applying their deltas. Added-vs-Removed is keyed off the
         // variant-specific AddLiquidity topic.
         let kind = match variant {
+            _ if ramp_topics().contains(&topic0) => AdapterEventKind::Unknown,
             CurveVariant::CryptoSwap => {
                 if topic0 == CurveCryptoSwapEvents::TokenExchange::SIGNATURE_HASH {
                     if CurveCryptoSwapEvents::TokenExchange::decode_log_data_validate(&log.data)
@@ -881,9 +913,13 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
         self.probe_count = probes.len();
         let balance_reads = (0..n_coins)
             .map(|i| Bytes::from(balance_abi::balancesCall { i: U256::from(i) }.abi_encode()));
+        let ramp_reads = RAMP_GETTERS
+            .iter()
+            .map(|getter| Bytes::copy_from_slice(&keccak256(getter)[..4]));
         let discover = probes
             .into_iter()
             .chain(balance_reads)
+            .chain(ramp_reads)
             .map(|calldata| ColdStartCall {
                 from: Address::ZERO,
                 to: self.pool,
@@ -906,9 +942,11 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
             CurvePhase::Discover => {
                 // Collect results from all successful discover probes (e.g. `(0, 1)`,
                 // `(0, 2)`, `(1, 0)`). A pool fails discovery only if none succeeded.
-                let (probes, balance_reads) = results
+                let (probes, reads) = results
                     .discovered
                     .split_at(self.probe_count.min(results.discovered.len()));
+                let (balance_reads, ramp_reads) =
+                    reads.split_at(self.coins.len().max(2).min(reads.len()));
                 let successful: Vec<_> = probes
                     .iter()
                     .filter(|call| call.result.is_success() && call.result.output().is_some())
@@ -939,6 +977,8 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
                 // sorted order for reproducible verify batches.
                 let mut discovered: Vec<(Address, U256)> = successful
                     .iter()
+                    .copied()
+                    .chain(ramp_reads.iter().filter(|call| call.result.is_success()))
                     .flat_map(|call| call.access.slots.iter().copied())
                     .collect();
                 discovered.sort_unstable();
@@ -1141,6 +1181,39 @@ mod tests {
     // topic hashes MUST differ per coin count — the bug the audit caught was
     // routing only the N=3 hashes, silently dropping 2-/4-coin pools' events.
     #[test]
+    fn a_ramp_resyncs_the_discovered_slots_in_every_dialect() {
+        struct EmptyView;
+        impl StateView for EmptyView {
+            fn storage(&self, _: Address, _: U256) -> Option<U256> {
+                None
+            }
+        }
+
+        let pool = Address::repeat_byte(0xf5);
+        let ramp = Log::new_unchecked(pool, vec![ramp_topics()[2]], Bytes::new());
+        let resyncs = [CurveVariant::StableSwap, CurveVariant::CryptoSwapNG].map(|variant| {
+            let reg = PoolRegistration::new(crate::adapters::PoolKey::Curve(pool)).with_metadata(
+                ProtocolMetadata::Curve(CurveMetadata {
+                    coins: vec![Address::repeat_byte(1), Address::repeat_byte(2)],
+                    discovered_slots: vec![U256::from(7)],
+                    variant,
+                    ..Default::default()
+                }),
+            );
+            CurveAdapter::default()
+                .decode_event(&reg, &ramp, &EmptyView)
+                .event
+                .map(|event| event.repair)
+        });
+
+        assert_eq!(
+            resyncs,
+            [CurveVariant::StableSwap, CurveVariant::CryptoSwapNG]
+                .map(|_| Some(RepairAction::VerifySlots(vec![(pool, U256::from(7))])))
+        );
+    }
+
+    #[test]
     fn liquidity_topics_differ_per_arity() {
         let (t2, t3, t4) = (
             curve_event_topics(2, CurveVariant::StableSwap),
@@ -1164,7 +1237,10 @@ mod tests {
         // Unconfigured (n=0) routes only the arity-independent topics:
         // TokenExchange + RemoveLiquidityOne in both the 2-arg (classic) and
         // 3-arg (NG) forms.
-        assert_eq!(curve_event_topics(0, CurveVariant::StableSwap).len(), 3);
+        assert_eq!(
+            curve_event_topics(0, CurveVariant::StableSwap).len(),
+            3 + ramp_topics().len()
+        );
     }
 
     // The CryptoSwap (uint256-id) TokenExchange signature hash MUST differ from
@@ -1424,7 +1500,10 @@ mod tests {
         // A 3-coin pool must probe (0, 1), (0, 2), and (1, 0) in round 1 so slots belonging
         // to coin 2 (e.g. Tricrypto slots 0x7 / 0x8) are captured during discovery; each pair at
         // every discover amount, then one `balances(i)` read per coin.
-        assert_eq!(plan.discover.len(), 3 * DISCOVER_DXS.len() + 3);
+        assert_eq!(
+            plan.discover.len(),
+            3 * DISCOVER_DXS.len() + 3 + RAMP_GETTERS.len()
+        );
 
         let results = ColdStartResults {
             discovered: vec![
@@ -1531,19 +1610,31 @@ mod tests {
         }
 
         /// Runs discovery on a 2-coin pool whose `get_dy` probes answer with `probes` (filled up
-        /// with reverts) and whose `balances(i)` reads answer with `balances`.
+        /// with reverts) and whose `balances(i)` reads answer with `balances`; no ramp getter exists.
         fn discover(
             probes: impl Fn(usize) -> ColdStartCallResult,
             balances: Vec<ColdStartCallResult>,
+        ) -> (usize, ColdStartStep, ColdStartOutcome) {
+            discover_with_ramp(probes, balances, |_| reverted())
+        }
+
+        fn discover_with_ramp(
+            probes: impl Fn(usize) -> ColdStartCallResult,
+            balances: Vec<ColdStartCallResult>,
+            ramp: impl Fn(usize) -> ColdStartCallResult,
         ) -> (usize, ColdStartStep, ColdStartOutcome) {
             let mut reg = registration();
             let mut planner = CurveAdapter::default()
                 .cold_start_planner(&reg, ColdStartPolicy::Eager)
                 .expect("planner created");
             let plan = planner.initial_plan(&EmptyView);
-            let probe_count = plan.discover.len() - balances.len();
+            let probe_count = plan.discover.len() - balances.len() - RAMP_GETTERS.len();
             let results = ColdStartResults {
-                discovered: (0..probe_count).map(probes).chain(balances).collect(),
+                discovered: (0..probe_count)
+                    .map(probes)
+                    .chain(balances)
+                    .chain((0..RAMP_GETTERS.len()).map(ramp))
+                    .collect(),
                 ..Default::default()
             };
             let step = planner.on_results(&results, &EmptyView);
@@ -1565,11 +1656,36 @@ mod tests {
                 vec![returned(U256::from(1), 3), returned(U256::from(1), 4)],
             );
 
-            assert_eq!(calls, 2 * DISCOVER_DXS.len() + 2);
+            assert_eq!(calls, 2 * DISCOVER_DXS.len() + 2 + RAMP_GETTERS.len());
             let ColdStartStep::Continue(next) = step else {
                 panic!("expected the verify round");
             };
             assert_eq!(next.verify, vec![(POOL, U256::from(3))]);
+        }
+
+        #[test]
+        fn the_ramp_slots_join_the_read_set_though_get_dy_skips_them_outside_a_ramp() {
+            let (_, step, _) = discover_with_ramp(
+                |_| returned(U256::from(7), 3),
+                vec![returned(U256::from(1), 3), returned(U256::from(1), 4)],
+                |getter| match getter {
+                    4 => returned(U256::from(1), 7),
+                    6 => returned(U256::from(1), 8),
+                    _ => reverted(),
+                },
+            );
+
+            let ColdStartStep::Continue(next) = step else {
+                panic!("expected the verify round");
+            };
+            assert_eq!(
+                next.verify,
+                vec![
+                    (POOL, U256::from(3)),
+                    (POOL, U256::from(7)),
+                    (POOL, U256::from(8))
+                ]
+            );
         }
 
         #[test]
