@@ -34,8 +34,8 @@
 
 use super::bytecode::{AdapterCodeSeed, BytecodeTemplateError};
 use super::cold_start::{
-    AdapterColdStartPlanner, ColdStartCall, ColdStartPlan, ColdStartResults, ColdStartRunReport,
-    ColdStartStep, SlotFetch,
+    AdapterColdStartPlanner, ColdStartCall, ColdStartCallResult, ColdStartPlan, ColdStartResults,
+    ColdStartRunReport, ColdStartStep, SlotFetch,
 };
 use super::curve_discovery::CurvePoolFactory;
 use super::factory::{FactoryConfig, PoolFactory};
@@ -107,13 +107,26 @@ mod abi {
 }
 use abi::{CurveCryptoSwapEvents, CurveTricryptoNgEvents, RemoveLiquidityOne, TokenExchange};
 
-/// The `dx` used by the cold-start discover call.
+mod balance_abi {
+    alloy_sol_types::sol! {
+        function balances(uint256 i) external view returns (uint256);
+    }
+}
+
+/// The `dx` amounts every cold-start discover pair is probed with.
 ///
-/// Its magnitude is irrelevant: `get_dy` SLOADs the full balance set +
-/// amplification + fee unconditionally, so any non-reverting `dx` captures the
-/// same read-set. A small fixed nonzero value keeps the discover call cheap and
-/// avoids the `dx == 0` degenerate path some StableSwap builds short-circuit.
-const DISCOVER_DX: U256 = U256::from_limbs([1_000_000, 0, 0, 0]);
+/// `get_dy` SLOADs the full balance set + amplification + fee unconditionally,
+/// so any non-reverting `dx` captures the same read-set; the read-sets of all
+/// successful probes are unioned. Nonzero amounts avoid the `dx == 0` path some
+/// StableSwap builds short-circuit. One amount is not enough: CryptoSwap pools
+/// revert below a pool-specific minimum (a Tricrypto-NG pool of 18-decimal
+/// coins reverts on 1e6 wei for every pair), while a large `dx` can exceed a
+/// thin pool or an 8-decimal coin.
+const DISCOVER_DXS: [U256; 3] = [
+    U256::from_limbs([1_000_000, 0, 0, 0]),
+    U256::from_limbs([1_000_000_000_000, 0, 0, 0]),
+    U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]),
+];
 
 /// Adapter for Curve StableSwap plain pools (slice 1).
 #[derive(Clone, Debug, Default)]
@@ -640,8 +653,12 @@ enum CurvePhase {
 
 /// Why a Curve cold start could not reach `Ready`.
 enum CurveRepair {
-    /// The discover `get_dy` call reverted, halted, or returned no output.
+    /// Every discover `get_dy` call reverted, halted, or returned no output.
     DiscoverFailed,
+    /// Every `get_dy` probe failed and the pool holds none of some coin: an
+    /// empty or drained pool, not a broken one. Carries the pool slots its
+    /// zero `balances(i)` reads touched.
+    Empty(Vec<U256>),
     /// The discover call succeeded but touched no slots under `restrict_to`.
     NoSlotsDiscovered,
     /// A discovered slot could not be fetched in the verify round (an archive
@@ -654,10 +671,13 @@ enum CurveRepair {
 /// - **Discover → verify** (the read-set is unknown). A real Curve pool's
 ///   `get_dy` read-set (balances + amplification + fee) lives behind a
 ///   non-predictable Vyper storage layout, so the planner cannot name the slots
-///   up front. Round 1 runs a `get_dy(0, 1, DISCOVER_DX)` call on the pool
+///   up front. Round 1 runs `get_dy` calls at each of [`DISCOVER_DXS`] on the pool
 ///   (`restrict_to = [pool]`) and captures the `(pool, slot)` pairs it SLOADs;
 ///   round 2 authoritatively verifies exactly those discovered slots so the live
-///   read-set is warmed for a subsequent `simulate_swap`.
+///   read-set is warmed for a subsequent `simulate_swap`. Round 1 also reads
+///   `balances(i)` of every coin, so a pool whose probes all fail is reported
+///   as empty when it holds none of some coin, and as a discover failure
+///   otherwise.
 /// - **Verify-only** (the read-set is already known — `CurveMetadata`
 ///   [`discovered_slots`](super::CurveMetadata::discovered_slots) was
 ///   pre-populated from a prior discovery, a block trace, or a registry). The
@@ -692,9 +712,12 @@ struct CurveColdStartPlanner {
     verified_slots: Vec<(Address, U256)>,
     /// Slots injected across the run (the refreshed read-set).
     changed_slots: Vec<SlotChange>,
-    /// Set when the run cannot reach `Ready` (discover failure / empty capture /
-    /// archive miss).
+    /// Set when the run cannot reach `Ready` (discover failure / empty pool /
+    /// empty capture / archive miss).
     repair: Option<CurveRepair>,
+    /// How many of round 1's discover calls are `get_dy` probes; the
+    /// `balances(i)` reads follow them.
+    probe_count: usize,
 }
 
 impl CurveColdStartPlanner {
@@ -754,7 +777,61 @@ impl CurveColdStartPlanner {
             verified_slots,
             changed_slots: Vec::new(),
             repair: None,
+            probe_count: 0,
         }
+    }
+
+    fn get_dy_calldata(&self, i: usize, j: usize, dx: U256) -> Bytes {
+        match self.variant {
+            CurveVariant::StableSwap => Bytes::from(
+                get_dyCall {
+                    i: i as i128,
+                    j: j as i128,
+                    dx,
+                }
+                .abi_encode(),
+            ),
+            // CryptoSwap v2 and Tricrypto-NG share the uint256 get_dy ABI.
+            CurveVariant::CryptoSwap | CurveVariant::CryptoSwapNG => Bytes::from(
+                super::sim::CurveCryptoSwap::get_dyCall {
+                    i: U256::from(i),
+                    j: U256::from(j),
+                    dx,
+                }
+                .abi_encode(),
+            ),
+        }
+    }
+
+    /// The pool slots the zero `balances(i)` reads touched, or `None` when no
+    /// read proved a coin's balance zero (a revert proves nothing: very old
+    /// pools take an `int128` index).
+    fn empty_balance_slots(&self, balance_reads: &[ColdStartCallResult]) -> Option<Vec<U256>> {
+        let empty: Vec<&ColdStartCallResult> = balance_reads
+            .iter()
+            .filter(|call| {
+                call.result.is_success()
+                    && call
+                        .result
+                        .output()
+                        .and_then(|output| {
+                            balance_abi::balancesCall::abi_decode_returns(output).ok()
+                        })
+                        .is_some_and(|balance| balance.is_zero())
+            })
+            .collect();
+        if empty.is_empty() {
+            return None;
+        }
+        let mut slots: Vec<U256> = empty
+            .iter()
+            .flat_map(|call| call.access.slots.iter())
+            .filter(|(address, _)| *address == self.pool)
+            .map(|(_, slot)| *slot)
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Some(slots)
     }
 }
 
@@ -779,33 +856,20 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
         let pairs = (1..n_coins)
             .map(|j| (0usize, j))
             .chain(std::iter::once((1usize, 0usize)));
-        let discover = pairs
-            .map(|(i, j)| {
-                let calldata = match self.variant {
-                    CurveVariant::StableSwap => Bytes::from(
-                        get_dyCall {
-                            i: i as i128,
-                            j: j as i128,
-                            dx: DISCOVER_DX,
-                        }
-                        .abi_encode(),
-                    ),
-                    // CryptoSwap v2 and Tricrypto-NG share the uint256 get_dy ABI.
-                    CurveVariant::CryptoSwap | CurveVariant::CryptoSwapNG => Bytes::from(
-                        super::sim::CurveCryptoSwap::get_dyCall {
-                            i: U256::from(i),
-                            j: U256::from(j),
-                            dx: DISCOVER_DX,
-                        }
-                        .abi_encode(),
-                    ),
-                };
-                ColdStartCall {
-                    from: Address::ZERO,
-                    to: self.pool,
-                    calldata,
-                    restrict_to: None,
-                }
+        let probes: Vec<Bytes> = pairs
+            .flat_map(|(i, j)| DISCOVER_DXS.map(|dx| self.get_dy_calldata(i, j, dx)))
+            .collect();
+        self.probe_count = probes.len();
+        let balance_reads = (0..n_coins)
+            .map(|i| Bytes::from(balance_abi::balancesCall { i: U256::from(i) }.abi_encode()));
+        let discover = probes
+            .into_iter()
+            .chain(balance_reads)
+            .map(|calldata| ColdStartCall {
+                from: Address::ZERO,
+                to: self.pool,
+                calldata,
+                restrict_to: None,
             })
             .collect();
         ColdStartPlan {
@@ -823,13 +887,18 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
             CurvePhase::Discover => {
                 // Collect results from all successful discover probes (e.g. `(0, 1)`,
                 // `(0, 2)`, `(1, 0)`). A pool fails discovery only if none succeeded.
-                let successful: Vec<_> = results
+                let (probes, balance_reads) = results
                     .discovered
+                    .split_at(self.probe_count.min(results.discovered.len()));
+                let successful: Vec<_> = probes
                     .iter()
                     .filter(|call| call.result.is_success() && call.result.output().is_some())
                     .collect();
                 if successful.is_empty() {
-                    self.repair = Some(CurveRepair::DiscoverFailed);
+                    self.repair = Some(match self.empty_balance_slots(balance_reads) {
+                        Some(slots) => CurveRepair::Empty(slots),
+                        None => CurveRepair::DiscoverFailed,
+                    });
                     return ColdStartStep::Done;
                 }
 
@@ -906,7 +975,20 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
         report.verified_slots = self.verified_slots.clone();
         report.changed_slots = self.changed_slots.clone();
 
-        match self.repair {
+        match &self.repair {
+            Some(CurveRepair::Empty(slots)) => {
+                report.status = PoolStatus::Degraded;
+                // Like a V2 pair with zero reserves: a degenerate pool, so purge
+                // its balance slots rather than rediscover a read-set that would
+                // fail the same way until liquidity returns.
+                ColdStartOutcome::NeedsRepair(
+                    report,
+                    RepairAction::PurgeSlots {
+                        address: self.pool,
+                        slots: slots.clone(),
+                    },
+                )
+            }
             Some(CurveRepair::DiscoverFailed) => {
                 report.status = PoolStatus::Degraded;
                 // Re-running discovery from scratch is the repair for a failed or
@@ -1299,8 +1381,9 @@ mod tests {
         let plan = planner.initial_plan(&EmptyView);
 
         // A 3-coin pool must probe (0, 1), (0, 2), and (1, 0) in round 1 so slots belonging
-        // to coin 2 (e.g. Tricrypto slots 0x7 / 0x8) are captured during discovery.
-        assert_eq!(plan.discover.len(), 3);
+        // to coin 2 (e.g. Tricrypto slots 0x7 / 0x8) are captured during discovery; each pair at
+        // every discover amount, then one `balances(i)` read per coin.
+        assert_eq!(plan.discover.len(), 3 * DISCOVER_DXS.len() + 3);
 
         let results = ColdStartResults {
             discovered: vec![
@@ -1355,5 +1438,134 @@ mod tests {
             ]
         );
         assert_eq!(next.accounts, vec![helper, pool]);
+    }
+
+    mod discover_outcomes {
+        use super::*;
+        use crate::adapters::CallOutcome;
+        use crate::adapters::cold_start::{
+            ColdStartCallResult, ColdStartResults, ColdStartRunReport, ColdStartStep,
+            StorageAccessList,
+        };
+
+        struct EmptyView;
+        impl StateView for EmptyView {
+            fn storage(&self, _: Address, _: U256) -> Option<U256> {
+                None
+            }
+        }
+
+        const POOL: Address = Address::repeat_byte(0xf5);
+
+        fn registration() -> PoolRegistration {
+            let meta = CurveMetadata::default()
+                .with_coins([Address::repeat_byte(0x01), Address::repeat_byte(0x02)])
+                .with_variant(CurveVariant::CryptoSwapNG);
+            PoolRegistration::new(crate::adapters::PoolKey::Curve(POOL))
+                .with_metadata(ProtocolMetadata::Curve(meta))
+        }
+
+        fn reverted() -> ColdStartCallResult {
+            ColdStartCallResult::new(
+                CallOutcome::Revert {
+                    output: Bytes::new(),
+                    gas_used: 0,
+                },
+                StorageAccessList::default(),
+            )
+        }
+
+        fn returned(value: U256, slot: u64) -> ColdStartCallResult {
+            ColdStartCallResult::new(
+                CallOutcome::Success {
+                    output: Bytes::from(value.to_be_bytes::<32>().to_vec()),
+                    gas_used: 0,
+                },
+                StorageAccessList {
+                    accounts: vec![POOL],
+                    slots: vec![(POOL, U256::from(slot))],
+                    ..Default::default()
+                },
+            )
+        }
+
+        /// Runs discovery on a 2-coin pool whose `get_dy` probes answer with `probes` (filled up
+        /// with reverts) and whose `balances(i)` reads answer with `balances`.
+        fn discover(
+            probes: impl Fn(usize) -> ColdStartCallResult,
+            balances: Vec<ColdStartCallResult>,
+        ) -> (usize, ColdStartStep, ColdStartOutcome) {
+            let mut reg = registration();
+            let mut planner = CurveAdapter::default()
+                .cold_start_planner(&reg, ColdStartPolicy::Eager)
+                .expect("planner created");
+            let plan = planner.initial_plan(&EmptyView);
+            let probe_count = plan.discover.len() - balances.len();
+            let results = ColdStartResults {
+                discovered: (0..probe_count).map(probes).chain(balances).collect(),
+                ..Default::default()
+            };
+            let step = planner.on_results(&results, &EmptyView);
+            let outcome = planner.finish(&mut reg, &ColdStartRunReport::default());
+            (plan.discover.len(), step, outcome)
+        }
+
+        #[test]
+        fn a_crypto_pool_that_reverts_on_a_tiny_dx_is_discovered_at_a_larger_one() {
+            let tiny_ones = DISCOVER_DXS.len() - 1;
+            let (calls, step, _) = discover(
+                |call| {
+                    if call % DISCOVER_DXS.len() < tiny_ones {
+                        reverted()
+                    } else {
+                        returned(U256::from(7), 3)
+                    }
+                },
+                vec![returned(U256::from(1), 3), returned(U256::from(1), 4)],
+            );
+
+            assert_eq!(calls, 2 * DISCOVER_DXS.len() + 2);
+            let ColdStartStep::Continue(next) = step else {
+                panic!("expected the verify round");
+            };
+            assert_eq!(next.verify, vec![(POOL, U256::from(3))]);
+        }
+
+        #[test]
+        fn an_empty_pool_purges_its_balance_slots_instead_of_rediscovering() {
+            let (_, step, outcome) = discover(
+                |_| reverted(),
+                vec![returned(U256::ZERO, 3), returned(U256::ZERO, 4)],
+            );
+
+            assert!(matches!(step, ColdStartStep::Done));
+            let ColdStartOutcome::NeedsRepair(report, repair) = outcome else {
+                panic!("expected a repair, got {outcome:?}");
+            };
+            assert_eq!(report.status, PoolStatus::Degraded);
+            assert_eq!(
+                repair,
+                RepairAction::PurgeSlots {
+                    address: POOL,
+                    slots: vec![U256::from(3), U256::from(4)],
+                }
+            );
+        }
+
+        #[test]
+        fn a_revert_while_the_pool_holds_balances_is_a_discover_failure() {
+            let (_, _, outcome) = discover(
+                |_| reverted(),
+                vec![returned(U256::from(5), 3), returned(U256::from(6), 4)],
+            );
+
+            assert!(
+                matches!(
+                    outcome,
+                    ColdStartOutcome::NeedsRepair(_, RepairAction::ColdStart { .. })
+                ),
+                "{outcome:?}"
+            );
+        }
     }
 }
