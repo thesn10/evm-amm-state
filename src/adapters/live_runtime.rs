@@ -4121,6 +4121,8 @@ impl AmmRuntimeActor {
             accepted.push((reservation, registration, adapter, work, options.class()));
         }
 
+        // One snapshot for the batch: each copies the hot overlay, and jobs hold theirs until they run.
+        let cache = self.cache.snapshot();
         let jobs = accepted
             .iter()
             .map(|(reservation, registration, _, work, _)| AmmColdStartJob {
@@ -4129,7 +4131,7 @@ impl AmmRuntimeActor {
                 registration: registration.clone(),
                 baseline: self.point,
                 registry: Arc::clone(&self.registry_snapshot),
-                cache: self.cache.snapshot(),
+                cache: Arc::clone(&cache),
                 policy: options.policy(),
                 class: options.class(),
                 target: AmmColdStartTarget::PendingRegistration,
