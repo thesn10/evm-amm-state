@@ -900,13 +900,11 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
             };
         }
 
-        // Round 1: ensure the pool's code, then probe `get_dy` across every coin
-        // index so 3-/4-coin pools (e.g. Tricrypto-NG) capture all coin-specific
-        // balances/price_scale slots in one round, plus the reverse (1, 0) direction.
+        // Round 1: ensure the pool's code, then probe `get_dy` across every directed
+        // coin pair `(i, j)` with `i != j` so multi-coin pools capture all coin-specific
+        // balances, price_scale, and external contract slots in one round.
         let n_coins = self.coins.len().max(2);
-        let pairs = (1..n_coins)
-            .map(|j| (0usize, j))
-            .chain(std::iter::once((1usize, 0usize)));
+        let pairs = (0..n_coins).flat_map(|i| (0..n_coins).filter(move |&j| j != i).map(move |j| (i, j)));
         let probes: Vec<Bytes> = pairs
             .flat_map(|(i, j)| DISCOVER_DXS.map(|dx| self.get_dy_calldata(i, j, dx)))
             .collect();
@@ -1497,12 +1495,12 @@ mod tests {
             .expect("planner created");
         let plan = planner.initial_plan(&EmptyView);
 
-        // A 3-coin pool must probe (0, 1), (0, 2), and (1, 0) in round 1 so slots belonging
-        // to coin 2 (e.g. Tricrypto slots 0x7 / 0x8) are captured during discovery; each pair at
-        // every discover amount, then one `balances(i)` read per coin.
+        // A 3-coin pool must probe all 6 directed `(i, j)` pairs (`i != j`) in round 1 so slots
+        // belonging to every coin direction (e.g. Tricrypto slots 0x7 / 0x8) are captured during
+        // discovery; each pair at every discover amount, then one `balances(i)` read per coin.
         assert_eq!(
             plan.discover.len(),
-            3 * DISCOVER_DXS.len() + 3 + RAMP_GETTERS.len()
+            6 * DISCOVER_DXS.len() + 3 + RAMP_GETTERS.len()
         );
 
         let results = ColdStartResults {
