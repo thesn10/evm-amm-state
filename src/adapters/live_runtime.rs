@@ -5312,10 +5312,19 @@ impl AmmRuntimeActor {
                 .quote_read_set_upstream_for_pool(pool.key())
                 .slots,
         );
-        if !provided.is_subset(&declared) {
+        let extends_declared = !provided.is_subset(&declared);
+        if extends_declared
+            && provided.iter().any(|&(address, slot)| {
+                !declared.contains(&(address, slot))
+                    && !adapter.allows_slot_patch(&registration, address, slot)
+            })
+        {
             return Err(AmmRuntimeCommandError::ColdStartWorker(
                 "scheduled slot patch escaped the active adapter read set".to_owned(),
             ));
+        }
+        if extends_declared {
+            adapter.record_patched_slots(&mut registration, &provided);
         }
         let repair = scheduled.kind == AmmWorkKind::Repair;
         if repair {
@@ -5331,7 +5340,7 @@ impl AmmRuntimeActor {
         let (version, first_sequence) = self.next_commit_identity(event_count)?;
         let permit = self.reserve_critical().await?;
         let storage_rollback = self.apply_prepared_storage(&storage);
-        if repair {
+        if repair || extends_declared {
             let refresh = self
                 .engine
                 .prepare_pool_refresh(pool.clone(), registration)?;

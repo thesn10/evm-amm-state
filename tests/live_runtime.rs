@@ -4917,3 +4917,175 @@ async fn curve_verify_only_fast_path_hydrates_external_slots_and_commits_ready()
         })
         .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v3_boundary_slot_patch_repair_extends_warmed_slots_and_recovers() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut cache = setup_cache().await;
+            align_cache(&mut cache, 500);
+            let adapter = Arc::new(ConcentratedLiquidityAdapter::default());
+            let mut registry = AdapterRegistry::new();
+            registry.register_adapter(adapter.clone())?;
+
+            let pool = Address::repeat_byte(0xc7);
+            let layout = V3StorageLayout::uniswap(60);
+            let cold_slot = v3_tick_bitmap_storage_key(42);
+            let registration = PoolRegistration::new(PoolKey::UniswapV3(pool))
+                .with_metadata(ProtocolMetadata::UniswapV3(
+                    V3Metadata::default()
+                        .with_tick_spacing(60)
+                        .with_storage_layout(layout.clone())
+                        .with_warmed_slots([layout.slot0_slot, layout.liquidity_slot]),
+                ))
+                .with_status(PoolStatus::Ready);
+            registry.register_pool(registration)?;
+
+            let runtime = AmmRuntime::spawn(
+                cache,
+                registry,
+                runtime_baseline(500),
+                AmmRuntimeConfig::default(),
+            )?;
+            let instance = runtime
+                .latest_snapshot()
+                .registry()
+                .pool_instance(&PoolKey::UniswapV3(pool))
+                .expect("v3 pool active")
+                .clone();
+
+            let assertions = Asserter::new();
+            assertions.push_success(&encoded_words([U256::from(0x55)]));
+            let provider = RootProvider::<AnyNetwork>::new(RpcClient::mocked(assertions));
+            let worker = runtime
+                .attach_cold_start_worker(provider, AmmColdStartWorkerConfig::default())
+                .await?;
+            let mut snapshots = runtime.subscribe_snapshots();
+            let mut observer = runtime.subscribe_events();
+
+            let scheduled = runtime
+                .queue_repair(
+                    instance.clone(),
+                    RepairAction::VerifySlots(vec![(pool, cold_slot)]),
+                )
+                .await?;
+
+            tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    let snap = snapshots.borrow().clone();
+                    if snap.cache().storage_value(pool, cold_slot) == Some(U256::from(0x55))
+                        && snap
+                            .registry()
+                            .pool(&instance)
+                            .is_some_and(|reg| reg.status == PoolStatus::Ready)
+                    {
+                        break;
+                    }
+                    snapshots.changed().await.expect("runtime remains alive");
+                }
+            })
+            .await?;
+
+            let mut completed = false;
+            while let Ok(Ok(event)) =
+                tokio::time::timeout(Duration::from_millis(20), observer.next_event()).await
+            {
+                match event.kind() {
+                    AmmRuntimeEventKind::WorkFailed { message, .. } => {
+                        anyhow::bail!("unexpected work failure during boundary repair: {message}");
+                    }
+                    AmmRuntimeEventKind::WorkCompleted { work } if *work == *scheduled.work() => {
+                        completed = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(completed, "expected repair work to complete");
+
+            let snapshot = runtime.latest_snapshot();
+            let published = snapshot.registry().pool(&instance).expect("pool exists");
+            assert!(
+                adapter
+                    .state_dependencies(published)
+                    .slots()
+                    .contains(&StateSlot::new(pool, cold_slot)),
+                "warmed_slots should include newly repaired boundary slot"
+            );
+
+            worker.shutdown();
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slot_patch_escaping_to_foreign_contract_still_fails() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut cache = setup_cache().await;
+            align_cache(&mut cache, 500);
+            let mut registry = AdapterRegistry::new();
+            registry.register_adapter(Arc::new(ConcentratedLiquidityAdapter::default()))?;
+
+            let pool = Address::repeat_byte(0xc8);
+            let foreign = Address::repeat_byte(0xee);
+            let layout = V3StorageLayout::uniswap(60);
+            let registration = PoolRegistration::new(PoolKey::UniswapV3(pool))
+                .with_metadata(ProtocolMetadata::UniswapV3(
+                    V3Metadata::default()
+                        .with_tick_spacing(60)
+                        .with_storage_layout(layout.clone())
+                        .with_warmed_slots([layout.slot0_slot, layout.liquidity_slot]),
+                ))
+                .with_status(PoolStatus::Ready);
+            registry.register_pool(registration)?;
+
+            let runtime = AmmRuntime::spawn(
+                cache,
+                registry,
+                runtime_baseline(500),
+                AmmRuntimeConfig::default(),
+            )?;
+            let instance = runtime
+                .latest_snapshot()
+                .registry()
+                .pool_instance(&PoolKey::UniswapV3(pool))
+                .expect("v3 pool active")
+                .clone();
+
+            let assertions = Asserter::new();
+            assertions.push_success(&encoded_words([U256::from(0x99)]));
+            let provider = RootProvider::<AnyNetwork>::new(RpcClient::mocked(assertions));
+            let worker = runtime
+                .attach_cold_start_worker(provider, AmmColdStartWorkerConfig::default())
+                .await?;
+            let mut observer = runtime.subscribe_events();
+
+            let _scheduled = runtime
+                .queue_repair(
+                    instance.clone(),
+                    RepairAction::VerifySlots(vec![(foreign, U256::from(99))]),
+                )
+                .await?;
+
+            let failure = tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    let event = observer.next_event().await?;
+                    if let AmmRuntimeEventKind::WorkFailed { message, .. } = event.kind() {
+                        return Ok::<String, anyhow::Error>(message.clone());
+                    }
+                }
+            })
+            .await??;
+            assert!(
+                failure.contains("scheduled slot patch escaped the active adapter read set"),
+                "unexpected failure message: {failure}"
+            );
+
+            worker.shutdown();
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}

@@ -222,6 +222,16 @@ impl AmmAdapter for ConcentratedLiquidityAdapter {
             )
     }
 
+    fn allows_slot_patch(&self, pool: &PoolRegistration, address: Address, _slot: U256) -> bool {
+        pool.key.address() == Some(address)
+    }
+
+    fn record_patched_slots(&self, pool: &mut PoolRegistration, slots: &BTreeSet<(Address, U256)>) {
+        if let Some(address) = pool.key.address() {
+            extend_v3_warmed_slots(pool, address, slots.iter().copied());
+        }
+    }
+
     fn pool_factories(&self, config: &FactoryConfig) -> Vec<Box<dyn PoolFactory>> {
         config
             .concentrated_liquidity
@@ -3313,6 +3323,25 @@ fn record_v3_warmed_slots(
     }
 }
 
+fn extend_v3_warmed_slots(
+    pool: &mut PoolRegistration,
+    address: Address,
+    patched_slots: impl Iterator<Item = (Address, U256)>,
+) {
+    let pool_slots = patched_slots
+        .filter_map(|(slot_address, slot)| (slot_address == address).then_some(slot));
+    match &mut pool.metadata {
+        ProtocolMetadata::UniswapV3(metadata)
+        | ProtocolMetadata::PancakeV3(metadata)
+        | ProtocolMetadata::Slipstream(metadata) => {
+            metadata.warmed_slots.extend(pool_slots);
+            metadata.warmed_slots.sort_unstable();
+            metadata.warmed_slots.dedup();
+        }
+        _ => {}
+    }
+}
+
 /// Next observation ring index `Oracle.write` will write to on a swap that moves the tick
 /// (`(index + 1) % cardinalityUpdated`), when it differs from `observationIndex`.
 fn v3_next_observation_index(slot0: U256) -> Option<u16> {
@@ -3696,6 +3725,30 @@ mod tests {
             panic!("metadata changed protocol");
         };
         assert_eq!(metadata.warmed_slots, vec![U256::ZERO, U256::from(4)]);
+    }
+
+    #[test]
+    fn slot_patch_ownership_allows_and_records_pool_slots_only() {
+        let address = Address::repeat_byte(0x42);
+        let foreign = Address::repeat_byte(0x43);
+        let adapter = ConcentratedLiquidityAdapter::default();
+        let mut pool = PoolRegistration::new(PoolKey::UniswapV3(address)).with_metadata(
+            ProtocolMetadata::UniswapV3(
+                V3Metadata::default()
+                    .with_tick_spacing(60)
+                    .with_warmed_slots([U256::ZERO, U256::from(4)]),
+            ),
+        );
+
+        assert!(adapter.allows_slot_patch(&pool, address, U256::from(999)));
+        assert!(!adapter.allows_slot_patch(&pool, foreign, U256::from(999)));
+
+        let patched = BTreeSet::from([(address, U256::from(999)), (foreign, U256::from(777))]);
+        adapter.record_patched_slots(&mut pool, &patched);
+
+        let deps = adapter.state_dependencies(&pool);
+        assert!(deps.slots().contains(&StateSlot::new(address, U256::from(999))));
+        assert!(!deps.slots().contains(&StateSlot::new(foreign, U256::from(777))));
     }
 
     #[test]

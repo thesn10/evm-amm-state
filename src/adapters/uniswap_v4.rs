@@ -33,6 +33,8 @@
 //! liquidity changes, so neither the storage-only cold start nor event replay
 //! would be exact.
 
+use std::collections::BTreeSet;
+
 use alloy_primitives::{Address, B256, Bytes, Log, U256, aliases::I24, aliases::U24, keccak256};
 use alloy_sol_types::{SolCall, SolEvent};
 
@@ -282,6 +284,24 @@ impl AmmAdapter for UniswapV4Adapter {
                     .into_iter()
                     .map(|slot| StateSlot::new(resolved.pool_manager, slot)),
             )
+    }
+
+    fn allows_slot_patch(&self, pool: &PoolRegistration, address: Address, _slot: U256) -> bool {
+        ResolvedV4Pool::resolve(pool).is_ok_and(|resolved| resolved.pool_manager == address)
+    }
+
+    fn record_patched_slots(&self, pool: &mut PoolRegistration, slots: &BTreeSet<(Address, U256)>) {
+        let Ok(resolved) = ResolvedV4Pool::resolve(pool) else {
+            return;
+        };
+        let pool_slots = slots.iter().filter_map(|(slot_address, slot)| {
+            (*slot_address == resolved.pool_manager).then_some(*slot)
+        });
+        if let ProtocolMetadata::UniswapV4(metadata) = &mut pool.metadata {
+            metadata.warmed_slots.extend(pool_slots);
+            metadata.warmed_slots.sort_unstable();
+            metadata.warmed_slots.dedup();
+        }
     }
 
     fn cold_start_planner(

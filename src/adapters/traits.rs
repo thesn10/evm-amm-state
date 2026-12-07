@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use alloy_primitives::{Address, B256, Log, U256};
 
 use super::bytecode::{AdapterCodeSeed, BytecodeTemplateError};
@@ -49,6 +51,22 @@ pub trait AmmAdapter: Send + Sync {
         addresses.extend(pool.state_addresses.iter().copied());
         PoolStateDependencies::default().with_whole_accounts(addresses)
     }
+
+    /// Whether a scheduled slot-patch repair for `pool` may write `(address, slot)`
+    /// even if it is not yet in [`Self::state_dependencies`].
+    ///
+    /// Adapters whose warmed read set expands lazily on demand (for example,
+    /// concentrated-liquidity boundary ticks outside the initial warmed radius)
+    /// override this to allow slots within the pool's own storage domain while
+    /// still rejecting unrelated contracts. Defaults to `false`.
+    fn allows_slot_patch(&self, _pool: &PoolRegistration, _address: Address, _slot: U256) -> bool {
+        false
+    }
+
+    /// Incorporate newly verified `slots` from a committed slot-patch repair
+    /// into `pool` metadata so [`Self::state_dependencies`] stays synchronized
+    /// with cached storage. Defaults to a no-op.
+    fn record_patched_slots(&self, _pool: &mut PoolRegistration, _slots: &BTreeSet<(Address, U256)>) {}
 
     /// Build factory drivers backed by `config`, if this adapter supports
     /// declarative pool discovery. Defaults to none so third-party adapters and
