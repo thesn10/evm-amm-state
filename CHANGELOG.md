@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add `AmmRuntimeHandle::subscribe_alerts`, a lossy observer stream of only the
+  `AmmRuntimeEventClass::Alert` events (`AmmRuntimeEventKind::class`): failures,
+  degraded pools, health changes and chain incidents. Per-pool work traffic no
+  longer competes with them for the observer capacity. `subscribe_events` still
+  carries every event.
+- Keep each owner's latest unresolved `WorkFailed` in the status snapshot
+  (`AmmRuntimeStatusSnapshot::failures`, `AmmWorkFailure`), so a lagged
+  observer recovers the failure message.
+- Publish one status snapshot per event batch instead of one per event; a
+  queued batch of N pools no longer clones the lifecycle map 2N times.
 - Add `ClFactorySpec::aero_cl` discovery for the reviewed Ethereum and Base
   Aero CL factories: `getPool` base slot 19, the enabled spacings, a CREATE2
   cross-check, the Aero layout and Metaquoter, and the pool's gauge read in the

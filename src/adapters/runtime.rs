@@ -504,6 +504,10 @@ pub enum PoolRuntimeState {
 }
 
 impl PoolRuntimeState {
+    const fn is_unhealthy(self) -> bool {
+        matches!(self, Self::Degraded | Self::Failed)
+    }
+
     /// Required/normal adapter-facing status for this operational state.
     ///
     /// `None` means teardown/failure preserves the last adapter classification.
@@ -1363,6 +1367,7 @@ pub struct AmmRuntimeStatusSnapshot {
     lifecycles: Arc<RuntimeLifecycleMap>,
     active_work: Arc<BTreeMap<RuntimeWorkId, AmmWorkProgress>>,
     queues: Arc<QueueDepths>,
+    failures: Arc<BTreeMap<RuntimeOwnerId, AmmWorkFailure>>,
     health: AmmRuntimeHealth,
 }
 
@@ -1382,8 +1387,19 @@ impl AmmRuntimeStatusSnapshot {
             lifecycles: Arc::new(lifecycles),
             active_work: Arc::new(active_work.into_iter().collect()),
             queues: Arc::new(queues),
+            failures: Arc::default(),
             health,
         }
+    }
+
+    /// Attach the latest unresolved failure of each owner.
+    #[must_use]
+    pub fn with_failures(
+        mut self,
+        failures: Arc<BTreeMap<RuntimeOwnerId, AmmWorkFailure>>,
+    ) -> Self {
+        self.failures = failures;
+        self
     }
 
     /// Last observer sequence reflected by this snapshot.
@@ -1436,9 +1452,53 @@ impl AmmRuntimeStatusSnapshot {
         &self.queues
     }
 
+    /// Latest unresolved failure of one owner, kept so a lagged observer can recover it.
+    pub fn failure(&self, owner: &RuntimeOwnerId) -> Option<&AmmWorkFailure> {
+        self.failures.get(owner)
+    }
+
+    /// Canonically ordered unresolved failures; an owner's entry ends with its next completed work.
+    pub fn failures(&self) -> impl Iterator<Item = (&RuntimeOwnerId, &AmmWorkFailure)> {
+        self.failures.iter()
+    }
+
     /// Runtime health.
     pub const fn health(&self) -> AmmRuntimeHealth {
         self.health
+    }
+}
+
+/// Latest failed work attempt of one runtime owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmmWorkFailure {
+    work: RuntimeWorkId,
+    message: String,
+    sequence: u64,
+}
+
+impl AmmWorkFailure {
+    /// Construct a failure record from the observer event that reported it.
+    pub fn new(work: RuntimeWorkId, message: String, sequence: u64) -> Self {
+        Self {
+            work,
+            message,
+            sequence,
+        }
+    }
+
+    /// Failed work attempt.
+    pub const fn work(&self) -> &RuntimeWorkId {
+        &self.work
+    }
+
+    /// Human-readable diagnostic message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Observer sequence of the `WorkFailed` event.
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
     }
 }
 
@@ -1623,6 +1683,42 @@ pub enum AmmRuntimeEventKind {
         /// New health.
         to: AmmRuntimeHealth,
     },
+}
+
+/// Volume class of an observer event, which decides the streams that carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmmRuntimeEventClass {
+    /// Failures, degraded pools, health changes and chain incidents; the volume follows the problems.
+    Alert,
+    /// Per-pool work and registration traffic; the volume follows the number of pools.
+    Progress,
+}
+
+impl AmmRuntimeEventKind {
+    /// The stream class of this event; only [`Alert`](AmmRuntimeEventClass::Alert) events reach alert subscribers.
+    pub const fn class(&self) -> AmmRuntimeEventClass {
+        match self {
+            Self::WorkFailed { .. }
+            | Self::Reorg { .. }
+            | Self::Gap { .. }
+            | Self::CoverageGap { .. }
+            | Self::HealthChanged { .. }
+            | Self::AdapterLifecycleTransition {
+                to: OwnerRuntimeState::Failed,
+                ..
+            }
+            | Self::DiscoveryLifecycleTransition {
+                to: OwnerRuntimeState::Failed,
+                ..
+            } => AmmRuntimeEventClass::Alert,
+            Self::PoolLifecycleTransition { from, to, .. }
+                if from.is_unhealthy() || to.is_unhealthy() =>
+            {
+                AmmRuntimeEventClass::Alert
+            }
+            _ => AmmRuntimeEventClass::Progress,
+        }
+    }
 }
 
 /// Monotonically sequenced observer event.

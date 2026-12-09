@@ -539,6 +539,50 @@ async fn observer_lag_is_explicit_and_latest_status_remains_recoverable() -> Res
         .await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn alert_observer_never_sees_per_block_progress() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut cache = setup_cache().await;
+            align_cache(&mut cache, 500);
+            let runtime = AmmRuntime::spawn(
+                cache,
+                AdapterRegistry::new(),
+                runtime_baseline(500),
+                AmmRuntimeConfig::default().with_observer_capacity(2),
+            )?;
+            let mut everything = runtime.subscribe_events();
+            let mut alerts = runtime.subscribe_alerts();
+
+            for block in 501..=504 {
+                runtime.ingest_batch(empty_canonical_batch(block)).await?;
+            }
+
+            assert!(matches!(
+                everything.next_event().await,
+                Err(AmmObserverError::Lagged { .. })
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), alerts.next_event())
+                    .await
+                    .is_err(),
+                "state commits are progress, not alerts"
+            );
+
+            runtime.shutdown().await?;
+            let event = alerts.next_event().await?;
+            assert!(matches!(
+                event.kind(),
+                AmmRuntimeEventKind::HealthChanged {
+                    to: AmmRuntimeHealth::ShuttingDown,
+                    ..
+                }
+            ));
+            Ok(())
+        })
+        .await
+}
+
 fn raw_canonical_batch(block_number: u64) -> ReactiveInputBatch<Ethereum> {
     let block = BlockRef {
         number: block_number,
@@ -5060,7 +5104,7 @@ async fn slot_patch_escaping_to_foreign_contract_still_fails() -> Result<()> {
             let worker = runtime
                 .attach_cold_start_worker(provider, AmmColdStartWorkerConfig::default())
                 .await?;
-            let mut observer = runtime.subscribe_events();
+            let mut observer = runtime.subscribe_alerts();
 
             let _scheduled = runtime
                 .queue_repair(
@@ -5082,6 +5126,11 @@ async fn slot_patch_escaping_to_foreign_contract_still_fails() -> Result<()> {
                 failure.contains("scheduled slot patch escaped the active adapter read set"),
                 "unexpected failure message: {failure}"
             );
+            let status = runtime.latest_status();
+            let recovered = status
+                .failure(&RuntimeOwnerId::Pool(instance))
+                .expect("a lagged observer can read the failure from the status");
+            assert_eq!(recovered.message(), failure);
 
             worker.shutdown();
             runtime.shutdown().await?;

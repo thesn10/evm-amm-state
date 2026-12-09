@@ -1,9 +1,10 @@
 use alloy_primitives::{Address, B256};
 use evm_amm_state::adapters::{
     AdapterGeneration, AdapterInstanceId, AdapterKey, AmmChangeImpact, AmmChangeSet,
-    AmmChangeSetError, AmmPoolChange, AmmPoolChangeKind, AmmRuntimeEvent, AmmRuntimeEventKind,
-    AmmRuntimeHealth, AmmRuntimeStatusSnapshot, AmmStateIncident, AmmStatePoint, AmmStateQuality,
-    AmmStateVersion, AmmWorkClass, AmmWorkKind, AmmWorkProgress, DiscoveryGeneration,
+    AmmChangeSetError, AmmPoolChange, AmmPoolChangeKind, AmmRuntimeEvent, AmmRuntimeEventClass,
+    AmmRuntimeEventKind, AmmRuntimeHealth, AmmRuntimeStatusSnapshot, AmmStateIncident,
+    AmmStatePoint, AmmStateQuality, AmmStateVersion, AmmWorkClass, AmmWorkFailure, AmmWorkKind,
+    AmmWorkProgress, DiscoveryGeneration,
     DiscoveryOwnerId, DiscoveryOwnerKey, InvalidPoolRuntimeTransition, InvalidWorkProgress,
     OwnerRuntimeState, PoolGeneration, PoolInstanceId, PoolKey, PoolLifecycle, PoolRuntimeState,
     PoolStateRef, PoolStateRevision, PoolStatus, ProtocolId, QueryEvidencePolicy, QueueDepths,
@@ -417,4 +418,89 @@ fn owner_and_work_generations_fence_replacements_and_retries_independently() {
         DiscoveryGeneration::new(u64::MAX).checked_next(),
         Err(RuntimeSequenceOverflow::new("DiscoveryGeneration"))
     );
+}
+
+fn pool_instance(byte: u8) -> PoolInstanceId {
+    PoolInstanceId::new(
+        PoolKey::UniswapV2(Address::repeat_byte(byte)),
+        PoolGeneration::new(1),
+    )
+}
+
+fn pool_transition(
+    from: PoolRuntimeState,
+    to: PoolRuntimeState,
+) -> AmmRuntimeEventKind {
+    AmmRuntimeEventKind::PoolLifecycleTransition {
+        pool: pool_instance(0x71),
+        from,
+        to,
+    }
+}
+
+#[test]
+fn event_class_separates_problems_from_per_pool_traffic() {
+    let work = RuntimeWorkId::new(RuntimeOwnerId::Pool(pool_instance(0x70)), WorkId::new(1));
+    let progress = AmmWorkProgress::new(AmmWorkKind::ColdStart, 1, None).unwrap();
+    let alerts = [
+        AmmRuntimeEventKind::WorkFailed {
+            work: work.clone(),
+            message: "boom".into(),
+        },
+        AmmRuntimeEventKind::HealthChanged {
+            from: AmmRuntimeHealth::Healthy,
+            to: AmmRuntimeHealth::Degraded,
+        },
+        AmmRuntimeEventKind::Gap { from: 1, to: 2 },
+        pool_transition(PoolRuntimeState::Hydrating, PoolRuntimeState::Degraded),
+        pool_transition(PoolRuntimeState::Degraded, PoolRuntimeState::Live),
+        pool_transition(PoolRuntimeState::Hydrating, PoolRuntimeState::Failed),
+    ];
+    let progress_events = [
+        AmmRuntimeEventKind::WorkQueued {
+            work: work.clone(),
+            class: AmmWorkClass::Bootstrap,
+            kind: AmmWorkKind::ColdStart,
+        },
+        AmmRuntimeEventKind::WorkProgress {
+            work: work.clone(),
+            progress,
+        },
+        AmmRuntimeEventKind::WorkCompleted { work },
+        pool_transition(PoolRuntimeState::Searchable, PoolRuntimeState::Live),
+        pool_transition(PoolRuntimeState::Discovered, PoolRuntimeState::Queued),
+    ];
+
+    assert!(
+        alerts
+            .iter()
+            .all(|kind| kind.class() == AmmRuntimeEventClass::Alert)
+    );
+    assert!(
+        progress_events
+            .iter()
+            .all(|kind| kind.class() == AmmRuntimeEventClass::Progress)
+    );
+}
+
+#[test]
+fn status_snapshot_exposes_the_failures_it_was_given() {
+    let owner = RuntimeOwnerId::Pool(pool_instance(0x72));
+    let work = RuntimeWorkId::new(owner.clone(), WorkId::new(3));
+    let failure = AmmWorkFailure::new(work.clone(), "no state".into(), 9);
+    let status = AmmRuntimeStatusSnapshot::new(
+        9,
+        AmmStateVersion::new(1),
+        RuntimeLifecycleMap::default(),
+        [],
+        QueueDepths::default(),
+        AmmRuntimeHealth::Healthy,
+    )
+    .with_failures(std::sync::Arc::new([(owner.clone(), failure)].into()));
+
+    let recovered = status.failure(&owner).expect("failure recorded");
+    assert_eq!(recovered.work(), &work);
+    assert_eq!(recovered.message(), "no state");
+    assert_eq!(recovered.sequence(), 9);
+    assert_eq!(status.failures().count(), 1);
 }

@@ -234,3 +234,46 @@ async fn focused_work_overtakes_queued_bootstrap_work() -> Result<()> {
         })
         .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_batch_publishes_one_status_ahead_of_its_events() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut registry = AdapterRegistry::new();
+            registry.register_adapter(Arc::new(UniswapV2Adapter::default()))?;
+            let runtime = runtime_with_registry(registry).await?;
+            let transport = GatedMockTransport::new(Asserter::new());
+            let provider = RootProvider::<AnyNetwork>::new(RpcClient::new(transport, true));
+            let _worker = runtime
+                .attach_cold_start_worker(
+                    provider,
+                    AmmColdStartWorkerConfig::default().with_max_concurrency(1),
+                )
+                .await?;
+            let mut events = runtime.subscribe_events();
+
+            runtime
+                .queue_cold_start(
+                    vec![
+                        v2_pool(Address::repeat_byte(0x41)),
+                        v2_pool(Address::repeat_byte(0x42)),
+                    ],
+                    AmmColdStartOptions::default(),
+                )
+                .await?;
+
+            let status = runtime.latest_status();
+            let sequences = [
+                events.next_event().await?.sequence(),
+                events.next_event().await?.sequence(),
+                events.next_event().await?.sequence(),
+                events.next_event().await?.sequence(),
+            ];
+            assert_eq!(sequences, [1, 2, 3, 4]);
+            assert!(status.sequence() >= 4);
+
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}

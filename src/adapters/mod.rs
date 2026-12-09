@@ -158,14 +158,15 @@ pub use registry::{AdapterRegistry, RegistryError, SubscriptionSpec};
 pub use runtime::{
     AdapterGeneration, AdapterInstanceId, AdapterKey, AmmChangeImpact, AmmChangeSet,
     AmmChangeSetError, AmmEventRef, AmmPoolChange, AmmPoolChangeKind,
-    AmmPreconfirmationRejectionReason, AmmRuntimeEvent, AmmRuntimeEventKind, AmmRuntimeHealth,
-    AmmRuntimeId, AmmRuntimeStatusSnapshot, AmmStateIncident, AmmStatePoint, AmmStateQuality,
-    AmmStateVersion, AmmWorkClass, AmmWorkKind, AmmWorkProgress, DiscoveryGeneration,
-    DiscoveryOwnerId, DiscoveryOwnerKey, InvalidPoolRuntimeTransition, InvalidWorkProgress,
-    OwnerRuntimeState, PoolGeneration, PoolInstanceId, PoolLifecycle, PoolRuntimeState,
-    PoolStateRef, PoolStateRevision, QueryEvidencePolicy, QueueDepths, RegistrationEvidenceSet,
-    RegistrationProvenance, RegistrationReorgAction, RegistrationSourceKey, RuntimeLifecycleMap,
-    RuntimeOwnerId, RuntimeSequenceOverflow, RuntimeWorkId, StatePosition, WorkId,
+    AmmPreconfirmationRejectionReason, AmmRuntimeEvent, AmmRuntimeEventClass, AmmRuntimeEventKind,
+    AmmRuntimeHealth, AmmRuntimeId, AmmRuntimeStatusSnapshot, AmmStateIncident, AmmStatePoint,
+    AmmStateQuality, AmmStateVersion, AmmWorkClass, AmmWorkFailure, AmmWorkKind, AmmWorkProgress,
+    DiscoveryGeneration, DiscoveryOwnerId, DiscoveryOwnerKey, InvalidPoolRuntimeTransition,
+    InvalidWorkProgress, OwnerRuntimeState, PoolGeneration, PoolInstanceId, PoolLifecycle,
+    PoolRuntimeState, PoolStateRef, PoolStateRevision, QueryEvidencePolicy, QueueDepths,
+    RegistrationEvidenceSet, RegistrationProvenance, RegistrationReorgAction,
+    RegistrationSourceKey, RuntimeLifecycleMap, RuntimeOwnerId, RuntimeSequenceOverflow,
+    RuntimeWorkId, StatePosition, WorkId,
 };
 pub use sim::{
     ExactOutputQuote, SimConfig, SimError, SwapQuote, quote_via_call, quote_via_call_from,

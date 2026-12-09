@@ -35,16 +35,16 @@ use super::{
     AmmChangeSet, AmmChangeSetError, AmmCommitTiming, AmmEventRef, AmmPoolChange,
     AmmPoolChangeKind, AmmPoolGenerationReservation, AmmPreconfirmationRejectionReason,
     AmmPreconfirmationTiming, AmmPreconfirmedSnapshot, AmmPreparedPoolState, AmmPreparedStorage,
-    AmmRuntimeEvent, AmmRuntimeEventKind, AmmRuntimeHealth, AmmRuntimeStatusSnapshot,
-    AmmStateCommit, AmmStateIncident, AmmStatePoint, AmmStateQuality, AmmStateSnapshot,
-    AmmStateVersion, AmmSyncEngine, AmmSyncError, AmmSyncIncident, AmmSyncPoolChangeKind,
-    AmmWorkClass, AmmWorkKind, AmmWorkProgress, DeferredWork, DiscoveryGeneration,
-    DiscoveryOwnerId, DiscoveryOwnerKey, DiscoveryOwnership, PoolDiscovery, PoolKey,
-    PoolRegistration, PoolRevisionMap, PoolRuntimeState, PoolStateRevision, QueryEvidencePolicy,
-    QueueDepths, RegistrationEvidenceSet, RegistrationProvenance, RegistrationReorgAction,
-    RegistrationSourceKey, RepairAction, RuntimeLifecycleMap, RuntimeOwnerId,
-    RuntimeSequenceOverflow, RuntimeWorkId, TokenEdgeDiscoveryReport, TokenEdgeDiscoveryRequest,
-    WorkId,
+    AmmRuntimeEvent, AmmRuntimeEventClass, AmmRuntimeEventKind, AmmRuntimeHealth,
+    AmmRuntimeStatusSnapshot, AmmStateCommit, AmmStateIncident, AmmStatePoint, AmmStateQuality,
+    AmmStateSnapshot, AmmStateVersion, AmmSyncEngine, AmmSyncError, AmmSyncIncident,
+    AmmSyncPoolChangeKind, AmmWorkClass, AmmWorkFailure, AmmWorkKind, AmmWorkProgress,
+    DeferredWork, DiscoveryGeneration, DiscoveryOwnerId, DiscoveryOwnerKey, DiscoveryOwnership,
+    PoolDiscovery, PoolKey, PoolRegistration, PoolRevisionMap, PoolRuntimeState, PoolStateRevision,
+    QueryEvidencePolicy, QueueDepths, RegistrationEvidenceSet, RegistrationProvenance,
+    RegistrationReorgAction, RegistrationSourceKey, RepairAction, RuntimeLifecycleMap,
+    RuntimeOwnerId, RuntimeSequenceOverflow, RuntimeWorkId, TokenEdgeDiscoveryReport,
+    TokenEdgeDiscoveryRequest, WorkId,
 };
 
 /// Hash-pinned, source-reconciled complete canonical block delivery.
@@ -1275,7 +1275,7 @@ impl AmmRuntime {
         ));
         let (status_tx, status_rx) = watch::channel(initial_status);
         let (interest_tx, interest_rx) = watch::channel(0u64);
-        let (observer_tx, _) = broadcast::channel(config.observer_capacity);
+        let observer_tx = EventBus::new(config.observer_capacity);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (exit_tx, exit_rx) = watch::channel(false);
         let (command_tx, command_rx) = mpsc::channel(config.command_capacity);
@@ -1316,6 +1316,7 @@ impl AmmRuntime {
             status: status_tx,
             observers: observer_tx.clone(),
             event_sequence: 0,
+            failures: Arc::default(),
             health: initial_health,
             interest_revision: 0,
             interest_revisions: interest_tx,
@@ -1435,7 +1436,7 @@ pub struct AmmRuntimeHandle {
     preconfirmations: watch::Receiver<Option<Arc<AmmPreconfirmedSnapshot>>>,
     status: watch::Receiver<Arc<AmmRuntimeStatusSnapshot>>,
     interest_revision: watch::Receiver<u64>,
-    observers: broadcast::Sender<AmmRuntimeEvent>,
+    observers: EventBus,
     shutdown: watch::Sender<bool>,
     exited: watch::Receiver<bool>,
     next_command_id: Arc<AtomicU64>,
@@ -1482,10 +1483,21 @@ impl AmmRuntimeHandle {
         *self.interest_revision.borrow()
     }
 
-    /// Subscribe to lossy observer events; lag is reported explicitly.
+    /// Subscribe to every lossy observer event; lag is reported explicitly.
     pub fn subscribe_events(&self) -> AmmObserver {
         AmmObserver {
-            events: self.observers.subscribe(),
+            events: self.observers.all.subscribe(),
+            exited: self.exited.clone(),
+        }
+    }
+
+    /// Subscribe to the lossy [`Alert`](AmmRuntimeEventClass::Alert) events only.
+    ///
+    /// Per-pool work traffic never enters this stream, so its volume follows the failures. After a
+    /// lag, [`AmmRuntimeStatusSnapshot::failures`] holds the unresolved failures.
+    pub fn subscribe_alerts(&self) -> AmmObserver {
+        AmmObserver {
+            events: self.observers.alerts.subscribe(),
             exited: self.exited.clone(),
         }
     }
@@ -1714,7 +1726,11 @@ impl AmmRuntimeHandle {
         config: AmmColdStartWorkerConfig,
     ) -> Result<AmmColdStartWorkerHandle, AmmColdStartWorkerError>
     where
-        P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork> + Clone + Send + Sync + 'static,
+        P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
     {
         let (control, handle) = spawn_cold_start_worker(self.clone(), provider, config)?;
         let (response, result) = oneshot::channel();
@@ -2082,6 +2098,32 @@ impl AmmRuntimeHandle {
 
     pub(crate) fn shutdown_requested(&self) -> bool {
         *self.shutdown.borrow()
+    }
+}
+
+/// The two lossy observer streams: every event, and the low-volume alerts among them.
+#[derive(Clone)]
+struct EventBus {
+    all: broadcast::Sender<AmmRuntimeEvent>,
+    alerts: broadcast::Sender<AmmRuntimeEvent>,
+}
+
+impl EventBus {
+    fn new(capacity: usize) -> Self {
+        Self {
+            all: broadcast::channel(capacity).0,
+            alerts: broadcast::channel(capacity).0,
+        }
+    }
+
+    fn publish(&self, event: AmmRuntimeEvent) {
+        let alert = event.kind().class() == AmmRuntimeEventClass::Alert;
+        if alert && self.alerts.receiver_count() > 0 {
+            let _ = self.alerts.send(event.clone());
+        }
+        if self.all.receiver_count() > 0 {
+            let _ = self.all.send(event);
+        }
     }
 }
 
@@ -2476,8 +2518,9 @@ struct AmmRuntimeActor {
     critical: Option<mpsc::Sender<Arc<AmmStateCommit>>>,
     critical_capacity: usize,
     status: watch::Sender<Arc<AmmRuntimeStatusSnapshot>>,
-    observers: broadcast::Sender<AmmRuntimeEvent>,
+    observers: EventBus,
     event_sequence: u64,
+    failures: Arc<BTreeMap<RuntimeOwnerId, AmmWorkFailure>>,
     health: AmmRuntimeHealth,
     interest_revision: u64,
     interest_revisions: watch::Sender<u64>,
@@ -6590,20 +6633,7 @@ impl AmmRuntimeActor {
             return Ok(());
         }
         let first_sequence = self.next_event_sequence(events.len())?;
-        for (offset, event) in events.into_iter().enumerate() {
-            let sequence = first_sequence + offset as u64;
-            self.event_sequence = sequence;
-            self.status
-                .send_replace(Arc::new(AmmRuntimeStatusSnapshot::new(
-                    sequence,
-                    self.version,
-                    self.lifecycle_snapshot(),
-                    self.active_work.clone(),
-                    self.queue_depths.clone(),
-                    self.health,
-                )));
-            let _ = self.observers.send(AmmRuntimeEvent::new(sequence, event));
-        }
+        self.publish_events(first_sequence, self.version, self.health, events);
         Ok(())
     }
 
@@ -6611,32 +6641,74 @@ impl AmmRuntimeActor {
         &mut self,
         transitions: Vec<super::PoolInstanceId>,
     ) -> Result<(), AmmRuntimeCommandError> {
-        if transitions.is_empty() {
-            return Ok(());
-        }
-        let first_sequence = self.next_event_sequence(transitions.len())?;
-        for (offset, pool) in transitions.into_iter().enumerate() {
+        let events = transitions
+            .into_iter()
+            .map(|pool| AmmRuntimeEventKind::PoolLifecycleTransition {
+                pool,
+                from: PoolRuntimeState::Searchable,
+                to: PoolRuntimeState::Live,
+            })
+            .collect();
+        self.publish_runtime_events(events)
+    }
+
+    /// Publishes a batch with one status snapshot: a watcher only ever sees the last of them.
+    fn publish_events(
+        &mut self,
+        first_sequence: u64,
+        version: AmmStateVersion,
+        health: AmmRuntimeHealth,
+        events: Vec<AmmRuntimeEventKind>,
+    ) {
+        let Some(last_offset) = events.len().checked_sub(1) else {
+            return;
+        };
+        let last_sequence = first_sequence + last_offset as u64;
+        self.event_sequence = last_sequence;
+        self.record_failures(first_sequence, &events);
+        self.status.send_replace(Arc::new(
+            AmmRuntimeStatusSnapshot::new(
+                last_sequence,
+                version,
+                self.lifecycle_snapshot(),
+                self.active_work.clone(),
+                self.queue_depths.clone(),
+                health,
+            )
+            .with_failures(self.failures.clone()),
+        ));
+
+        events.into_iter().enumerate().for_each(|(offset, kind)| {
             let sequence = first_sequence + offset as u64;
-            self.event_sequence = sequence;
-            self.status
-                .send_replace(Arc::new(AmmRuntimeStatusSnapshot::new(
-                    sequence,
-                    self.version,
-                    self.lifecycle_snapshot(),
-                    self.active_work.clone(),
-                    self.queue_depths.clone(),
-                    self.health,
-                )));
-            let _ = self.observers.send(AmmRuntimeEvent::new(
-                sequence,
-                AmmRuntimeEventKind::PoolLifecycleTransition {
-                    pool,
-                    from: PoolRuntimeState::Searchable,
-                    to: PoolRuntimeState::Live,
-                },
-            ));
+            self.observers.publish(AmmRuntimeEvent::new(sequence, kind));
+        });
+    }
+
+    /// Keeps each owner's latest failure until its next work completes or the pool goes away.
+    fn record_failures(&mut self, first_sequence: u64, events: &[AmmRuntimeEventKind]) {
+        for (offset, kind) in events.iter().enumerate() {
+            match kind {
+                AmmRuntimeEventKind::WorkFailed { work, message } => {
+                    let failure = AmmWorkFailure::new(
+                        work.clone(),
+                        message.clone(),
+                        first_sequence + offset as u64,
+                    );
+                    Arc::make_mut(&mut self.failures).insert(work.owner().clone(), failure);
+                }
+                AmmRuntimeEventKind::WorkCompleted { work } => self.resolve_failure(work.owner()),
+                AmmRuntimeEventKind::RegistrationRemoved { pool } => {
+                    self.resolve_failure(&RuntimeOwnerId::Pool(pool.clone()));
+                }
+                _ => {}
+            }
         }
-        Ok(())
+    }
+
+    fn resolve_failure(&mut self, owner: &RuntimeOwnerId) {
+        if self.failures.contains_key(owner) {
+            Arc::make_mut(&mut self.failures).remove(owner);
+        }
     }
 
     fn registry_quality(&self) -> AmmStateQuality {
@@ -7189,20 +7261,7 @@ impl AmmRuntimeActor {
     ) {
         let health = runtime_health(quality);
         self.health = health;
-        for (offset, event) in observer_events.into_iter().enumerate() {
-            let sequence = first_sequence + offset as u64;
-            self.event_sequence = sequence;
-            self.status
-                .send_replace(Arc::new(AmmRuntimeStatusSnapshot::new(
-                    sequence,
-                    version,
-                    self.lifecycle_snapshot(),
-                    self.active_work.clone(),
-                    self.queue_depths.clone(),
-                    health,
-                )));
-            let _ = self.observers.send(AmmRuntimeEvent::new(sequence, event));
-        }
+        self.publish_events(first_sequence, version, health, observer_events);
     }
 
     fn mark_untrusted(&mut self) {
@@ -7216,24 +7275,16 @@ impl AmmRuntimeActor {
         let Some(sequence) = self.event_sequence.checked_add(1) else {
             return;
         };
-        self.event_sequence = sequence;
         self.health = AmmRuntimeHealth::Untrusted;
-        self.status
-            .send_replace(Arc::new(AmmRuntimeStatusSnapshot::new(
-                sequence,
-                self.version,
-                self.lifecycle_snapshot(),
-                self.active_work.clone(),
-                self.queue_depths.clone(),
-                AmmRuntimeHealth::Untrusted,
-            )));
-        let _ = self.observers.send(AmmRuntimeEvent::new(
+        self.publish_events(
             sequence,
-            AmmRuntimeEventKind::HealthChanged {
+            self.version,
+            AmmRuntimeHealth::Untrusted,
+            vec![AmmRuntimeEventKind::HealthChanged {
                 from: previous,
                 to: AmmRuntimeHealth::Untrusted,
-            },
-        ));
+            }],
+        );
     }
 
     fn publish_shutting_down(&mut self) {
@@ -7247,24 +7298,16 @@ impl AmmRuntimeActor {
             self.health = AmmRuntimeHealth::ShuttingDown;
             return;
         };
-        self.event_sequence = sequence;
         self.health = AmmRuntimeHealth::ShuttingDown;
-        self.status
-            .send_replace(Arc::new(AmmRuntimeStatusSnapshot::new(
-                sequence,
-                self.version,
-                self.lifecycle_snapshot(),
-                self.active_work.clone(),
-                self.queue_depths.clone(),
-                AmmRuntimeHealth::ShuttingDown,
-            )));
-        let _ = self.observers.send(AmmRuntimeEvent::new(
+        self.publish_events(
             sequence,
-            AmmRuntimeEventKind::HealthChanged {
+            self.version,
+            AmmRuntimeHealth::ShuttingDown,
+            vec![AmmRuntimeEventKind::HealthChanged {
                 from: previous,
                 to: AmmRuntimeHealth::ShuttingDown,
-            },
-        ));
+            }],
+        );
     }
 }
 
