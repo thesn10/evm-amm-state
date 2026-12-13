@@ -4979,7 +4979,7 @@ async fn v3_boundary_slot_patch_repair_extends_warmed_slots_and_recovers() -> Re
                 .with_metadata(ProtocolMetadata::UniswapV3(
                     V3Metadata::default()
                         .with_tick_spacing(60)
-                        .with_storage_layout(layout.clone())
+                        .with_storage_layout(layout)
                         .with_warmed_slots([layout.slot0_slot, layout.liquidity_slot]),
                 ))
                 .with_status(PoolStatus::Ready);
@@ -5079,7 +5079,7 @@ async fn slot_patch_escaping_to_foreign_contract_still_fails() -> Result<()> {
                 .with_metadata(ProtocolMetadata::UniswapV3(
                     V3Metadata::default()
                         .with_tick_spacing(60)
-                        .with_storage_layout(layout.clone())
+                        .with_storage_layout(layout)
                         .with_warmed_slots([layout.slot0_slot, layout.liquidity_slot]),
                 ))
                 .with_status(PoolStatus::Ready);

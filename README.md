@@ -299,10 +299,10 @@ offline once warmed:
 ```rust,no_run
 use std::sync::Arc;
 
-use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_network::AnyNetwork;
+use evm_amm_state::alloy_eips::{BlockId, BlockNumberOrTag};
+use evm_amm_state::alloy_network::AnyNetwork;
 use alloy_primitives::{U256, address};
-use alloy_provider::{Provider, RootProvider};
+use evm_amm_state::alloy_provider::{Provider, RootProvider};
 use evm_fork_cache::cache::EvmCache;
 use evm_amm_state::adapters::{
     AdapterRegistry, AmmAdapter, ColdStartPolicy, PoolKey, PoolRegistration,

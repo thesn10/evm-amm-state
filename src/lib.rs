@@ -64,6 +64,7 @@ pub use evm_fork_cache::{
 };
 
 #[cfg(all(test, feature = "alloy1"))]
+#[allow(clippy::single_component_path_imports)]
 pub(crate) use alloy_transport;
 #[cfg(all(test, feature = "alloy2"))]
 pub(crate) use alloy2_transport as alloy_transport;
