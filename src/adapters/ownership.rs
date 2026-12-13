@@ -47,6 +47,7 @@ pub struct PoolStateDependencies {
     associated_addresses: Vec<Address>,
     whole_accounts: Vec<Address>,
     slots: Vec<StateSlot>,
+    balances: Vec<Address>,
 }
 
 impl PoolStateDependencies {
@@ -74,6 +75,13 @@ impl PoolStateDependencies {
         self
     }
 
+    /// Add accounts whose native balance quotes read; every slot repair refetches them too.
+    pub fn with_balances(mut self, addresses: impl IntoIterator<Item = Address>) -> Self {
+        self.balances.extend(addresses);
+        self.normalize();
+        self
+    }
+
     /// Canonically ordered state-associated addresses.
     pub fn associated_addresses(&self) -> &[Address] {
         &self.associated_addresses
@@ -89,7 +97,16 @@ impl PoolStateDependencies {
         &self.slots
     }
 
+    /// Canonically ordered native-balance owners.
+    pub fn balances(&self) -> &[Address] {
+        &self.balances
+    }
+
     fn normalize(&mut self) {
+        self.balances.sort_unstable();
+        self.balances.dedup();
+        self.associated_addresses
+            .extend(self.balances.iter().copied());
         self.whole_accounts.sort_unstable();
         self.whole_accounts.dedup();
         self.slots.sort_unstable();

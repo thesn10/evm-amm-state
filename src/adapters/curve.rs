@@ -366,6 +366,7 @@ impl AmmAdapter for CurveAdapter {
         PoolStateDependencies::default()
             .with_associated_addresses(associated)
             .with_slots(slots)
+            .with_balances(native_account(pool))
     }
 
     fn cold_start_planner(
@@ -444,6 +445,9 @@ impl AmmAdapter for CurveAdapter {
             .copied()
             .filter(|addr| !addr.is_zero() && *addr != pool_address)
             .collect();
+        // A cold start overwrites the balance of these accounts only; a code seed already does.
+        let seeded = matches!(&pool.metadata, ProtocolMetadata::Curve(m) if m.code_seed.is_some());
+        targets.extend(native_account(pool).filter(|_| !seeded));
         targets.sort_unstable();
         targets.dedup();
         targets
@@ -561,33 +565,14 @@ impl AmmAdapter for CurveAdapter {
             }
         };
 
-        // A Curve event delta is not an exact absolute balance (`get_dy`'s
-        // read-set spans balances + A + fee, all behind a non-predictable Vyper
-        // layout), so the reactive path re-verifies exactly the cold-start
-        // discovered slots: a `VerifySlots` repair the runtime lowers into a
-        // hash-pinned resync that re-reads the post-event state authoritatively.
-        // This mirrors Balancer's `Swap` decode and avoids lossy delta math. The
-        // discovered slots are persisted on `CurveMetadata.discovered_slots` by
-        // the cold-start `finish`.
+        // Vyper layouts make event deltas unpredictable, so re-read everything `get_dy` reads.
+        // An empty read-set stays a no-op: an error here would fail the whole `ingest_batch`.
         let repair = match &pool.metadata {
             ProtocolMetadata::Curve(metadata) if !metadata.discovered_slots.is_empty() => {
-                match pool.key.address() {
-                    Some(address) => RepairAction::VerifySlots(
-                        metadata
-                            .discovered_slots
-                            .iter()
-                            .map(|slot| (address, *slot))
-                            .collect(),
-                    ),
-                    // Address-less Curve key (should not happen for a routed
-                    // event) — nothing to target, fall back to the no-op.
-                    None => RepairAction::None,
-                }
+                pool.key.address().map_or(RepairAction::None, |address| {
+                    RepairAction::VerifySlots(event_slots(address, metadata))
+                })
             }
-            // Empty discovered slots (cold-start has not run / found them) OR
-            // non-Curve / Unknown metadata: fall back to the conservative no-op.
-            // Crucially NOT an error — an error here would fail the WHOLE
-            // `ingest_batch` (the Solidly batch-robustness lesson).
             _ => RepairAction::None,
         };
 
@@ -684,6 +669,30 @@ impl AmmAdapter for CurveAdapter {
     }
 }
 
+/// The pool's slots and the foreign ones `get_dy` reads; V3 oracle cells follow their own logs.
+fn event_slots(pool: Address, metadata: &CurveMetadata) -> Vec<(Address, U256)> {
+    let foreign = metadata
+        .external_slots
+        .iter()
+        .copied()
+        .filter(|(address, _)| !address.is_zero() && !metadata.v3_oracles.contains(address));
+
+    metadata
+        .discovered_slots
+        .iter()
+        .map(|slot| (pool, *slot))
+        .chain(foreign)
+        .collect()
+}
+
+/// The pool account, when its quotes read its native balance.
+fn native_account(pool: &PoolRegistration) -> Option<Address> {
+    match &pool.metadata {
+        ProtocolMetadata::Curve(metadata) if metadata.holds_native_currency() => pool.key.address(),
+        _ => None,
+    }
+}
+
 /// The phase a [`CurveColdStartPlanner`] is in between rounds.
 enum CurvePhase {
     /// Round 1 ran the `get_dy` discover call; classify its result next.
@@ -745,6 +754,7 @@ struct CurveColdStartPlanner {
     /// and re-emitted on `Ready` (seeding itself is handled by the registry
     /// before the driver runs; the planner only carries it through `finish`).
     code_seed: Option<Bytes>,
+    holds_native: bool,
     policy: ColdStartPolicy,
     phase: CurvePhase,
     /// External helper accounts touched by `get_dy` (e.g. StableSwap-NG and
@@ -817,6 +827,7 @@ impl CurveColdStartPlanner {
         };
         Self {
             pool,
+            holds_native: metadata.holds_native_currency(),
             coins: metadata.coins,
             variant: metadata.variant,
             code_seed: metadata.code_seed,
@@ -896,6 +907,8 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
         if matches!(self.phase, CurvePhase::Verify) {
             return ColdStartPlan {
                 verify: self.verified_slots.clone(),
+                // A balance resync into a cold account would create it without code.
+                accounts: self.holds_native.then_some(self.pool).into_iter().collect(),
                 ..Default::default()
             };
         }
@@ -1139,6 +1152,7 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
                     // Preserve any caller-supplied bytecode seed across the run.
                     code_seed: self.code_seed.clone(),
                     v3_oracles: self.v3_oracles.clone(),
+                    holds_native: self.holds_native,
                 });
                 pool.status = PoolStatus::Ready;
                 report.status = PoolStatus::Ready;
@@ -1151,6 +1165,7 @@ impl AdapterColdStartPlanner for CurveColdStartPlanner {
 #[cfg(test)]
 mod tests {
     use super::abi::{AddLiquidity, RemoveLiquidity, RemoveLiquidityImbalance};
+    use alloy_primitives::address;
     use super::*;
 
     // The arity-3 topics derived from `n_coins` must equal the `sol!`-macro
@@ -1208,6 +1223,54 @@ mod tests {
             resyncs,
             [CurveVariant::StableSwap, CurveVariant::CryptoSwapNG]
                 .map(|_| Some(RepairAction::VerifySlots(vec![(pool, U256::from(7))])))
+        );
+    }
+
+    #[test]
+    fn an_event_rereads_foreign_slots_but_leaves_oracle_cells_to_their_logs() {
+        let [pool, token, oracle] = [1, 2, 3].map(Address::repeat_byte);
+        let slot = U256::from(7);
+        let metadata = CurveMetadata::default()
+            .with_discovered_slots([slot])
+            .with_external_slots([(token, slot), (oracle, slot), (Address::ZERO, slot)])
+            .with_v3_oracles([oracle]);
+
+        assert_eq!(event_slots(pool, &metadata), [(pool, slot), (token, slot)]);
+    }
+
+    #[test]
+    fn native_pools_declare_their_balance_and_refresh_their_account() {
+        let pool = Address::repeat_byte(0xaa);
+        let adapter = CurveAdapter::default();
+        let coins = [Address::repeat_byte(1), Address::repeat_byte(2)];
+        let listed = CurveMetadata::default().with_coins([
+            address!("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"),
+            coins[0],
+        ]);
+        let wrapped = CurveMetadata::default()
+            .with_coins(coins)
+            .with_native_currency();
+        let token_only = CurveMetadata::default().with_coins(coins);
+        let seeded = wrapped.clone().with_code_seed([0x00]);
+
+        let declared = [listed, wrapped, token_only, seeded].map(|metadata| {
+            let reg = PoolRegistration::new(crate::adapters::PoolKey::Curve(pool))
+                .with_metadata(ProtocolMetadata::Curve(metadata));
+
+            (
+                adapter.state_dependencies(&reg).balances().to_vec(),
+                adapter.verified_code_targets(&reg),
+            )
+        });
+
+        assert_eq!(
+            declared,
+            [
+                (vec![pool], vec![pool]),
+                (vec![pool], vec![pool]),
+                (vec![], vec![]),
+                (vec![pool], vec![]),
+            ]
         );
     }
 
@@ -1443,6 +1506,17 @@ mod tests {
         let plan = planner.initial_plan(&EmptyView);
 
         assert!(plan.discover.is_empty(), "verify-only skips discover");
+        let native = reg.clone().with_metadata(ProtocolMetadata::Curve(
+            CurveMetadata::default()
+                .with_discovered_slots([U256::from(1)])
+                .with_native_currency(),
+        ));
+        let preload = adapter
+            .cold_start_planner(&native, ColdStartPolicy::Eager)
+            .expect("planner created")
+            .initial_plan(&EmptyView)
+            .accounts;
+        assert_eq!(preload, [pool]);
         assert!(
             plan.accounts.is_empty(),
             "helper code is declared via verified_code_targets, not Accounts phase"

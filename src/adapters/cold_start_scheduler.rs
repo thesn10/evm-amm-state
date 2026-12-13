@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::alloy_eips::BlockId;
 use crate::alloy_network::AnyNetwork;
 use crate::alloy_provider::Provider;
 use tokio::sync::{mpsc, watch};
@@ -16,7 +17,7 @@ use evm_fork_cache::{StorageBatchConfig, StorageFetchStrategy};
 use super::cold_start::{
     DiscoverRoundFetcher, PreparedPoolFetchers, PreparedPoolJob, PreparedPoolStep,
     PreparedSnapshotState, ResumableColdStartConfig, bulk_account_fields_proof_fetcher,
-    prepare_fast_pool, prepare_verified_code_targets,
+    fetch_account_fields_bulk_with_retry, prepare_fast_pool, prepare_verified_code_targets,
 };
 use super::{
     AdapterRegistrySnapshot, AmmPreparedStorage, AmmRuntimeCommandError, AmmRuntimeHandle,
@@ -381,6 +382,7 @@ pub(crate) struct AmmSlotPatchJob {
     pub(crate) pool: PoolInstanceId,
     pub(crate) baseline: AmmStatePoint,
     slots: Vec<(alloy_primitives::Address, alloy_primitives::U256)>,
+    balances: Vec<alloy_primitives::Address>,
     pub(crate) class: AmmWorkClass,
 }
 
@@ -400,8 +402,15 @@ impl AmmSlotPatchJob {
             pool,
             baseline,
             slots,
+            balances: Vec::new(),
             class,
         }
+    }
+
+    /// Also refetch the native balance of `accounts`.
+    pub(crate) fn with_balances(mut self, accounts: &[alloy_primitives::Address]) -> Self {
+        self.balances = accounts.to_vec();
+        self
     }
 }
 
@@ -799,7 +808,7 @@ async fn run_slot_patch_quantum<P>(
 
     let provider = Arc::new(provider);
     let fetcher = StorageRoundFetcher::from_provider(
-        provider,
+        Arc::clone(&provider),
         config.storage_batch_config,
         config.storage_fetch_strategy,
     );
@@ -843,6 +852,13 @@ async fn run_slot_patch_quantum<P>(
         .iter()
         .map(|value| AmmPreparedStorage::new(value.address(), value.slot(), value.value()))
         .collect();
+    let balances = match fetch_balances(provider.as_ref(), &job.balances, job.baseline).await {
+        Ok(balances) => balances,
+        Err(error) => {
+            fail_job(runtime, job.work, error).await;
+            return;
+        }
+    };
     if let Err(error) = runtime
         .report_scheduled_round(job.work.clone(), 0, None)
         .await
@@ -854,11 +870,38 @@ async fn run_slot_patch_quantum<P>(
     // A terminal repair/deferred commit can hand off more exact-owner work.
     admission.release();
     if let Err(error) = runtime
-        .commit_scheduled_slot_patch(work.clone(), job.pool, job.baseline, storage)
+        .commit_scheduled_slot_patch(work.clone(), job.pool, job.baseline, storage, balances)
         .await
     {
         fail_job(runtime, work, error).await;
     }
+}
+
+/// The native balance of every account at `baseline`; an omitted account is an error.
+async fn fetch_balances<P>(
+    provider: &P,
+    accounts: &[alloy_primitives::Address],
+    baseline: AmmStatePoint,
+) -> Result<Vec<(alloy_primitives::Address, alloy_primitives::U256)>, String>
+where
+    P: Provider<AnyNetwork>,
+{
+    if accounts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let block = BlockId::from((baseline.block_hash(), Some(true)));
+    let samples = fetch_account_fields_bulk_with_retry(provider, accounts, block)
+        .await
+        .map_err(|error| error.to_string())?;
+    if samples.len() != accounts.len() {
+        return Err("balance resync did not return every requested account".to_owned());
+    }
+
+    Ok(samples
+        .into_iter()
+        .map(|(address, sample)| (address, sample.balance))
+        .collect())
 }
 
 async fn run_cold_start_quantum<P>(

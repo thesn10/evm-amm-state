@@ -1938,9 +1938,29 @@ pub struct CurveMetadata {
     /// Cold start warms their whole oracle surface and their logs keep it exact. Found by
     /// discovery; pre-fill it with `external_slots` for a verify-only cold start.
     pub v3_oracles: Vec<Address>,
+    /// The pool holds the chain's native currency, which `get_dy` may read as its account balance.
+    /// Implied by the `0xEeee…` coin; set it when `coins` lists the wrapper instead.
+    pub holds_native: bool,
 }
 
+/// The coin Curve pools list for the chain's native currency.
+#[cfg(feature = "curve")]
+const CURVE_NATIVE_COIN: Address =
+    alloy_primitives::address!("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
+
 impl CurveMetadata {
+    /// Mark a pool that holds the native currency but lists its wrapper in `coins`.
+    pub fn with_native_currency(mut self) -> Self {
+        self.holds_native = true;
+        self
+    }
+
+    /// Whether quotes may depend on the pool's native balance.
+    #[cfg(feature = "curve")]
+    pub(crate) fn holds_native_currency(&self) -> bool {
+        self.holds_native || self.coins.contains(&CURVE_NATIVE_COIN)
+    }
+
     /// Set (replace) the pool's static coin ordering.
     pub fn with_coins(mut self, coins: impl IntoIterator<Item = Address>) -> Self {
         self.coins = coins.into_iter().collect();

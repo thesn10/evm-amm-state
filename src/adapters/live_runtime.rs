@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 use crate::alloy_eips::BlockId;
 use crate::alloy_network::Ethereum;
 use crate::alloy_rpc_types_eth::Header as RpcHeader;
-use evm_fork_cache::BlockContextError;
+use alloy_primitives::{Address, U256};
 use evm_fork_cache::cache::EvmCache;
 use evm_fork_cache::reactive::{
     BlockRef, ChainStatus, DeliveryScope, FlashblockRef, HandlerId, ReactiveBaselineError,
     ReactiveInput, ReactiveInputBatch, ReactiveReport, StateEffectQuality,
 };
+use evm_fork_cache::{AccountPatch, BlockContextError, StateUpdate};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::cold_start_scheduler::{
@@ -2052,6 +2053,7 @@ impl AmmRuntimeHandle {
         pool: super::PoolInstanceId,
         baseline: AmmStatePoint,
         storage: Vec<AmmPreparedStorage>,
+        balances: Vec<(Address, U256)>,
     ) -> Result<Arc<AmmChangeSet>, AmmRuntimeCommandError> {
         let (response, result) = oneshot::channel();
         self.commands
@@ -2060,6 +2062,7 @@ impl AmmRuntimeHandle {
                 pool,
                 baseline,
                 storage,
+                balances,
                 response,
             })
             .await
@@ -2295,6 +2298,7 @@ enum AmmRuntimeCommand {
         pool: super::PoolInstanceId,
         baseline: AmmStatePoint,
         storage: Vec<AmmPreparedStorage>,
+        balances: Vec<(Address, U256)>,
         response: oneshot::Sender<Result<Arc<AmmChangeSet>, AmmRuntimeCommandError>>,
     },
     FailScheduledWork {
@@ -2790,10 +2794,11 @@ impl AmmRuntimeActor {
                 pool,
                 baseline,
                 storage,
+                balances,
                 response,
             } => {
                 let result = self
-                    .commit_scheduled_slot_patch(work.clone(), pool, baseline, storage)
+                    .commit_scheduled_slot_patch(work.clone(), pool, baseline, storage, balances)
                     .await;
                 let _ = response.send(self.resolve_repair_commit(Some(&work), result));
             }
@@ -4591,13 +4596,22 @@ impl AmmRuntimeActor {
                 class,
                 target: AmmColdStartTarget::ActiveRefresh,
             }]),
-            AmmFollowUpTask::SlotPatch { slots } => worker.submit_slot_patch(AmmSlotPatchJob::new(
-                work.clone(),
-                pool.clone(),
-                self.point,
-                slots.iter().copied(),
-                class,
-            )),
+            AmmFollowUpTask::SlotPatch { slots } => {
+                let dependencies = self
+                    .engine
+                    .registry()
+                    .adapter(registration.protocol())
+                    .map(|adapter| adapter.state_dependencies(&registration))
+                    .unwrap_or_default();
+                let job = AmmSlotPatchJob::new(
+                    work.clone(),
+                    pool.clone(),
+                    self.point,
+                    slots.iter().copied(),
+                    class,
+                );
+                worker.submit_slot_patch(job.with_balances(dependencies.balances()))
+            }
         };
         if let Err(error) = submit {
             self.engine.ownership_mut().untrack_work(&work);
@@ -5301,6 +5315,7 @@ impl AmmRuntimeActor {
         pool: super::PoolInstanceId,
         baseline: AmmStatePoint,
         storage: Vec<AmmPreparedStorage>,
+        balances: Vec<(Address, U256)>,
     ) -> Result<Arc<AmmChangeSet>, AmmRuntimeCommandError> {
         let scheduled = self
             .scheduled_followups
@@ -5392,6 +5407,13 @@ impl AmmRuntimeActor {
                 return Err(error.into());
             }
         }
+        let balances = balances
+            .into_iter()
+            .map(|(address, balance)| {
+                StateUpdate::account(address, AccountPatch::default().balance(balance))
+            })
+            .collect::<Vec<_>>();
+        self.cache.apply_updates(&balances);
         let mut revisions = (*self.revisions).clone();
         let revision = revisions
             .get(&pool)

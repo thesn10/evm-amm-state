@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Curve events now re-read `external_slots` (not the V3 oracle cells, which follow
+  their own logs) and refetch the balance of pools holding the native currency.
+  Callers that list the wrapper instead of `0xEeee…` in `coins` must set
+  `CurveMetadata::with_native_currency`.
 - Add `AmmRuntimeHandle::subscribe_alerts`, a lossy observer stream of only the
   `AmmRuntimeEventClass::Alert` events (`AmmRuntimeEventKind::class`): failures,
   degraded pools, health changes and chain incidents. Per-pool work traffic no

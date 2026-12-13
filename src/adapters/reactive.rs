@@ -6,10 +6,11 @@ use crate::alloy_network::Ethereum;
 use alloy_primitives::{Address, B256, U256};
 use crate::alloy_rpc_types_eth::Filter;
 use evm_fork_cache::reactive::{
-    HandlerError, HandlerId, HandlerOutcome, HookSignal, InvalidationReason, InvalidationRequest,
-    LogInterest, LogMatcher, LogRouteIndex, LogRouteKey, ReactiveContext, ReactiveEffect,
-    ReactiveHandler, ReactiveInput, ReactiveInterest, ReportTag, ResyncBlock, ResyncId,
-    ResyncPriority, ResyncReason, ResyncRequest, ResyncTarget, RouteKeySpec, StateEffectQuality,
+    AccountFieldMask, HandlerError, HandlerId, HandlerOutcome, HookSignal, InvalidationReason,
+    InvalidationRequest, LogInterest, LogMatcher, LogRouteIndex, LogRouteKey, ReactiveContext,
+    ReactiveEffect, ReactiveHandler, ReactiveInput, ReactiveInterest, ReportTag, ResyncBlock,
+    ResyncId, ResyncPriority, ResyncReason, ResyncRequest, ResyncTarget, RouteKeySpec,
+    StateEffectQuality,
 };
 
 use super::state::UpstreamStateView;
@@ -807,6 +808,10 @@ fn handle_routed_log(
         predicted.has_skipped(),
         instance,
     ));
+    if matches!(repair, RepairAction::VerifySlots(_)) {
+        let balances = adapter.state_dependencies(pool).balances().to_vec();
+        effects.extend(balance_resyncs(ctx, &event, &balances, instance));
+    }
     let quality = quality_for_event(&event, predicted.has_skipped());
     let tags = event_labels(pool, &event, quality);
     let required_repair = (!matches!(repair, RepairAction::None)).then(|| {
@@ -1181,6 +1186,33 @@ fn verify_slot_resyncs(
         .collect()
 }
 
+/// Slot repairs leave native balances stale, so they are refetched alongside.
+fn balance_resyncs(
+    ctx: &ReactiveContext,
+    event: &AdapterEvent,
+    addresses: &[Address],
+    instance: Option<&PoolInstanceId>,
+) -> Vec<ReactiveEffect> {
+    let block = resync_block(ctx);
+    let fields = AccountFieldMask {
+        balance: true,
+        ..Default::default()
+    };
+
+    addresses
+        .iter()
+        .map(|&address| {
+            ReactiveEffect::Resync(ResyncRequest {
+                id: ResyncId::new(resync_id(instance, event, address, &[], &block, ctx)),
+                reason: ResyncReason::HandlerRequested,
+                block: block.clone(),
+                targets: vec![ResyncTarget::Account { address, fields }],
+                priority: ResyncPriority::High,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn resync_block(ctx: &ReactiveContext) -> ResyncBlock {
     if matches!(
         &ctx.chain_status,
@@ -1350,6 +1382,75 @@ mod tests {
             0,
         )
         .expect("reviewed Base evidence")
+    }
+
+    #[cfg(feature = "curve")]
+    #[test]
+    fn a_native_curve_event_also_resyncs_the_pool_balance() {
+        struct EmptyView;
+        impl evm_fork_cache::StateView for EmptyView {
+            fn storage(&self, _: Address, _: U256) -> Option<U256> {
+                None
+            }
+        }
+
+        let pool = Address::repeat_byte(0x21);
+        let registration = PoolRegistration::new(PoolKey::Curve(pool)).with_metadata(
+            super::super::ProtocolMetadata::Curve(
+                super::super::CurveMetadata::default()
+                    .with_discovered_slots([U256::from(1)])
+                    .with_native_currency(),
+            ),
+        );
+        let ctx = ReactiveContext {
+            chain_id: Some(1),
+            source: evm_fork_cache::reactive::InputSource::Synthetic,
+            chain_status: evm_fork_cache::reactive::ChainStatus::Pending,
+            block: None,
+            transaction_index: Some(0),
+            log_index: Some(0),
+        };
+        let topic = alloy_primitives::keccak256("RampA(uint256,uint256,uint256,uint256)");
+        let log = alloy_primitives::Log::new_unchecked(pool, vec![topic], Default::default());
+
+        let outcome = handle_routed_log(
+            &ctx,
+            &log,
+            None,
+            &EmptyView,
+            &registration,
+            &super::super::CurveAdapter::default(),
+            None,
+            None,
+        )
+        .expect("ramp event is handled");
+
+        let targets: Vec<_> = outcome
+            .effects
+            .iter()
+            .filter_map(|effect| match effect {
+                ReactiveEffect::Resync(request) => Some(request.targets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let balance = AccountFieldMask {
+            balance: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            targets,
+            [
+                ResyncTarget::StorageSlots {
+                    address: pool,
+                    slots: vec![U256::from(1)],
+                },
+                ResyncTarget::Account {
+                    address: pool,
+                    fields: balance,
+                },
+            ]
+        );
     }
 
     #[test]

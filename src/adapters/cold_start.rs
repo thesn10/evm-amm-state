@@ -1224,7 +1224,7 @@ pub(crate) fn is_transient_rpc_message(message: &str) -> bool {
 }
 
 #[cfg(feature = "live-runtime")]
-async fn fetch_account_fields_bulk_with_retry<P>(
+pub(crate) async fn fetch_account_fields_bulk_with_retry<P>(
     provider: &P,
     addresses: &[Address],
     block: BlockId,
