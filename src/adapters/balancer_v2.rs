@@ -56,6 +56,96 @@ fn is_two_token_pool(pool_id: B256) -> bool {
     u16::from_be_bytes([bytes[20], bytes[21]]) == TWO_TOKEN_SPECIALIZATION
 }
 
+fn pool_address_from_id(pool_id: B256) -> Address {
+    Address::from_slice(&pool_id.as_slice()[..20])
+}
+
+fn resolve_pool_address(pool: &PoolRegistration, metadata: &BalancerV2Metadata) -> Option<Address> {
+    metadata
+        .pool_address
+        .or_else(|| pool.key.bytes32().map(pool_address_from_id))
+}
+
+fn resolve_vault(pool: &PoolRegistration, metadata: &BalancerV2Metadata) -> Option<Address> {
+    metadata
+        .vault
+        .or_else(|| pool.state_addresses.first().copied())
+}
+
+fn build_query_batch_swap_calldata(
+    pool_id: B256,
+    token_in: Address,
+    token_out: Address,
+    amount_in: U256,
+) -> Bytes {
+    Bytes::from(
+        queryBatchSwapCall {
+            kind: 0, // GIVEN_IN
+            swaps: vec![BatchSwapStep {
+                poolId: pool_id,
+                assetInIndex: U256::ZERO,
+                assetOutIndex: U256::from(1),
+                amount: amount_in,
+                userData: Bytes::new(),
+            }],
+            assets: vec![token_in, token_out],
+            funds: FundManagement {
+                sender: Address::ZERO,
+                fromInternalBalance: false,
+                recipient: Address::ZERO,
+                toInternalBalance: false,
+            },
+        }
+        .abi_encode(),
+    )
+}
+
+fn build_swap_discover_calls(
+    vault: Address,
+    pool_id: B256,
+    pool_address: Address,
+    tokens: &[Address],
+    balances: &[U256],
+) -> Vec<ColdStartCall> {
+    let mut non_bpt: Vec<(Address, U256)> = tokens
+        .iter()
+        .copied()
+        .zip(balances.iter().copied())
+        .filter(|(token, balance)| *token != pool_address && !balance.is_zero())
+        .collect();
+    if non_bpt.len() < 2 {
+        non_bpt = tokens
+            .iter()
+            .copied()
+            .zip(balances.iter().copied())
+            .filter(|(_, balance)| !balance.is_zero())
+            .collect();
+    }
+    if non_bpt.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut pairs = Vec::with_capacity(non_bpt.len());
+    for j in 1..non_bpt.len() {
+        pairs.push((0, j));
+    }
+    pairs.push((1, 0));
+
+    pairs
+        .into_iter()
+        .map(|(i, j)| {
+            let (token_in, bal_in) = non_bpt[i];
+            let (token_out, _) = non_bpt[j];
+            let amount_in = (bal_in / U256::from(1000_u64)).max(U256::from(1_u64));
+            ColdStartCall::new(
+                Address::ZERO,
+                vault,
+                build_query_batch_swap_calldata(pool_id, token_in, token_out, amount_in),
+            )
+        })
+        .collect()
+}
+
 /// Extract the 112-bit `cash` field at the low (bits 0–111) or high (bits
 /// 112–223) position of a packed vault balance word.
 fn cash_field(word: U256, high: bool) -> U256 {
@@ -344,13 +434,9 @@ impl AmmAdapter for BalancerV2Adapter {
 
     fn state_dependencies(&self, pool: &PoolRegistration) -> PoolStateDependencies {
         let mut associated = pool.state_addresses.clone();
-        let mut whole_accounts = Vec::new();
         let mut slots = Vec::new();
         if let ProtocolMetadata::BalancerV2(metadata) = &pool.metadata {
-            if let Some(vault) = metadata
-                .vault
-                .or_else(|| pool.state_addresses.first().copied())
-            {
+            if let Some(vault) = resolve_vault(pool, metadata) {
                 associated.push(vault);
                 slots.extend(
                     metadata
@@ -360,14 +446,57 @@ impl AmmAdapter for BalancerV2Adapter {
                         .map(|slot| StateSlot::new(vault, slot)),
                 );
             }
-            if let Some(pool_address) = metadata.pool_address {
-                whole_accounts.push(pool_address);
+            if let Some(pool_address) = resolve_pool_address(pool, metadata) {
+                associated.push(pool_address);
+                slots.extend(
+                    metadata
+                        .pool_slots
+                        .iter()
+                        .copied()
+                        .map(|slot| StateSlot::new(pool_address, slot)),
+                );
+            }
+            for &(ext_addr, slot) in &metadata.external_slots {
+                if !ext_addr.is_zero() {
+                    associated.push(ext_addr);
+                    slots.push(StateSlot::new(ext_addr, slot));
+                }
             }
         }
+        associated.retain(|addr| !addr.is_zero());
+        associated.sort_unstable();
+        associated.dedup();
         PoolStateDependencies::default()
             .with_associated_addresses(associated)
-            .with_whole_accounts(whole_accounts)
             .with_slots(slots)
+    }
+
+    fn verified_code_targets(&self, pool: &PoolRegistration) -> Vec<Address> {
+        let mut targets: Vec<Address> = pool
+            .state_addresses
+            .iter()
+            .copied()
+            .filter(|addr| !addr.is_zero())
+            .collect();
+        if let ProtocolMetadata::BalancerV2(metadata) = &pool.metadata {
+            if let Some(vault) = resolve_vault(pool, metadata) {
+                targets.push(vault);
+            }
+            if let Some(pool_address) = resolve_pool_address(pool, metadata) {
+                targets.push(pool_address);
+            }
+            targets.extend(
+                metadata
+                    .external_slots
+                    .iter()
+                    .map(|(addr, _)| *addr)
+                    .filter(|addr| !addr.is_zero()),
+            );
+        }
+        targets.retain(|addr| !addr.is_zero());
+        targets.sort_unstable();
+        targets.dedup();
+        targets
     }
 
     fn cold_start_planner(
@@ -378,9 +507,7 @@ impl AmmAdapter for BalancerV2Adapter {
         // Resolve the vault: prefer cached metadata, fall back to the first
         // registered state address. Without one there is nothing to discover on.
         let vault = match &pool.metadata {
-            ProtocolMetadata::BalancerV2(metadata) => metadata
-                .vault
-                .or_else(|| pool.state_addresses.first().copied()),
+            ProtocolMetadata::BalancerV2(metadata) => resolve_vault(pool, metadata),
             _ => pool.state_addresses.first().copied(),
         };
         let Some(vault) = vault else {
@@ -394,24 +521,28 @@ impl AmmAdapter for BalancerV2Adapter {
             ));
         };
 
-        // A non-empty `balance_slots` means the vault read-set is already known (a
+        // A non-empty `balance_slots` means the read-set is already known (a
         // prior discovery / trace), so the planner runs a verify-only fast path
-        // instead of rediscovering. `tokens` and the probed `token_cash` map are
-        // preserved across a verify-only run (there is no `getPoolTokens` decode /
-        // probe to repopulate them).
-        let (known_slots, tokens, known_token_cash) = match &pool.metadata {
-            ProtocolMetadata::BalancerV2(metadata) => (
-                metadata.balance_slots.clone(),
-                metadata.tokens.clone(),
-                metadata.token_cash.clone(),
-            ),
-            _ => (Vec::new(), Vec::new(), Vec::new()),
-        };
+        // instead of rediscovering. `tokens`, `pool_slots`, `external_slots`,
+        // and the probed `token_cash` map are preserved across a verify-only run.
+        let (known_slots, known_pool_slots, known_external_slots, tokens, known_token_cash) =
+            match &pool.metadata {
+                ProtocolMetadata::BalancerV2(metadata) => (
+                    metadata.balance_slots.clone(),
+                    metadata.pool_slots.clone(),
+                    metadata.external_slots.clone(),
+                    metadata.tokens.clone(),
+                    metadata.token_cash.clone(),
+                ),
+                _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            };
 
         Ok(Box::new(BalancerV2ColdStartPlanner::new(
             vault,
             pool_id,
             known_slots,
+            known_pool_slots,
+            known_external_slots,
             tokens,
             known_token_cash,
             policy,
@@ -512,7 +643,9 @@ impl AmmAdapter for BalancerV2Adapter {
 enum BalancerPhase {
     /// Round 1 ran the `getPoolTokens` discover call; classify its result next.
     Discover,
-    /// Round 2 verified the discovered balance slots; the next `on_results` is done.
+    /// Round 2 ran `queryBatchSwap` discover calls; collect pool/external slots next.
+    DiscoverSwap,
+    /// Final round verified the discovered slots; the next `on_results` is done.
     Verify,
 }
 
@@ -547,6 +680,7 @@ enum BalancerRepair {
 /// report) so later slices can refine `HotSlotsOnly`/`Lazy`.
 struct BalancerV2ColdStartPlanner {
     vault: Address,
+    pool_address: Address,
     pool_id: B256,
     policy: ColdStartPolicy,
     phase: BalancerPhase,
@@ -560,7 +694,15 @@ struct BalancerV2ColdStartPlanner {
     /// Per-token cash-field locations: rebuilt by the discover-phase probe, or
     /// carried from config-supplied metadata in verify-only mode.
     token_cash: Vec<BalancerTokenBalance>,
-    /// The vault balance slots discovered in round 1 and verified in round 2.
+    /// Vault balance slots discovered from `getPoolTokens`.
+    balance_slots: Vec<U256>,
+    /// Pool-contract slots discovered by tracing `queryBatchSwap`.
+    pool_slots: Vec<U256>,
+    /// External contract slots (e.g. rate providers) discovered by tracing `queryBatchSwap`.
+    external_slots: Vec<(Address, U256)>,
+    /// External/pool accounts touched by `queryBatchSwap` (persisted into `pool.state_addresses`).
+    discovered_accounts: Vec<Address>,
+    /// All slots (vault + pool + external) discovered in round 1/2 and verified in the verify round.
     verified_slots: Vec<(Address, U256)>,
     /// Slots injected across the run (the refreshed balances).
     changed_slots: Vec<SlotChange>,
@@ -569,44 +711,56 @@ struct BalancerV2ColdStartPlanner {
 }
 
 impl BalancerV2ColdStartPlanner {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         vault: Address,
         pool_id: B256,
         known_slots: Vec<U256>,
+        known_pool_slots: Vec<U256>,
+        known_external_slots: Vec<(Address, U256)>,
         tokens: Vec<Address>,
         known_token_cash: Vec<BalancerTokenBalance>,
         policy: ColdStartPolicy,
     ) -> Self {
+        let pool_address = pool_address_from_id(pool_id);
         // A pre-populated balance read-set selects the verify-only fast path:
-        // start in `Verify` with those slots, so `initial_plan` emits one verify
-        // round (no getPoolTokens discover) and `finish` persists them. Sort +
-        // dedup for a stable, minimal fetch set. An empty read-set keeps the
-        // discover->verify default (byte-for-byte unchanged from before).
-        let mut slots = known_slots;
-        slots.sort_unstable();
-        slots.dedup();
-        let (phase, verified_slots) = if slots.is_empty() {
+        // start in `Verify` with all known vault, pool, and external slots.
+        let mut balance_slots = known_slots;
+        balance_slots.sort_unstable();
+        balance_slots.dedup();
+        let mut pool_slots = known_pool_slots;
+        pool_slots.sort_unstable();
+        pool_slots.dedup();
+        let mut external_slots = known_external_slots;
+        external_slots.sort_unstable();
+        external_slots.dedup();
+
+        let (phase, verified_slots) = if balance_slots.is_empty() {
             (BalancerPhase::Discover, Vec::new())
         } else {
-            (
-                BalancerPhase::Verify,
-                slots.into_iter().map(|slot| (vault, slot)).collect(),
-            )
+            let mut all_slots: Vec<(Address, U256)> = balance_slots
+                .iter()
+                .map(|slot| (vault, *slot))
+                .chain(pool_slots.iter().map(|slot| (pool_address, *slot)))
+                .chain(external_slots.iter().copied())
+                .collect();
+            all_slots.sort_unstable();
+            all_slots.dedup();
+            (BalancerPhase::Verify, all_slots)
         };
         Self {
             vault,
+            pool_address,
             pool_id,
             policy,
             phase,
-            // Discover mode overwrites this from the getPoolTokens decode;
-            // verify-only mode preserves the config-supplied tokens (they came
-            // from the prior discovery that produced the known read-set).
             tokens,
-            // Discover mode fills these from the getPoolTokens decode + probe;
-            // verify-only mode has no decode, so `balances` stays empty (probe
-            // skipped) and the carried `token_cash` is preserved.
             balances: Vec::new(),
             token_cash: known_token_cash,
+            balance_slots,
+            pool_slots,
+            external_slots,
+            discovered_accounts: Vec::new(),
             verified_slots,
             changed_slots: Vec::new(),
             repair: None,
@@ -691,26 +845,112 @@ impl AdapterColdStartPlanner for BalancerV2ColdStartPlanner {
 
                 // Collect the discovered vault slots (already restricted to the
                 // vault). The access list is a set, so order is unspecified.
-                let discovered: Vec<(Address, U256)> = call
+                let mut balance_slots: Vec<U256> = call
                     .access
                     .slots
                     .iter()
                     .filter(|(address, _)| *address == self.vault)
-                    .copied()
+                    .map(|(_, slot)| *slot)
                     .collect();
+                balance_slots.sort_unstable();
+                balance_slots.dedup();
 
                 // Empty capture is a distinguishable signal: a verify round over
                 // zero slots would be a no-op, so record a repair and finish rather
                 // than continue.
-                if discovered.is_empty() {
+                if balance_slots.is_empty() {
                     self.repair = Some(BalancerRepair::NoSlotsDiscovered);
                     return ColdStartStep::Done;
                 }
 
-                self.verified_slots = discovered.clone();
+                self.balance_slots = balance_slots;
+                let swap_calls = build_swap_discover_calls(
+                    self.vault,
+                    self.pool_id,
+                    self.pool_address,
+                    &self.tokens,
+                    &self.balances,
+                );
+                if swap_calls.is_empty() {
+                    let verify: Vec<(Address, U256)> = self
+                        .balance_slots
+                        .iter()
+                        .map(|slot| (self.vault, *slot))
+                        .collect();
+                    self.verified_slots = verify.clone();
+                    self.phase = BalancerPhase::Verify;
+                    return ColdStartStep::Continue(ColdStartPlan {
+                        verify,
+                        ..Default::default()
+                    });
+                }
+
+                self.phase = BalancerPhase::DiscoverSwap;
+                ColdStartStep::Continue(ColdStartPlan {
+                    discover: swap_calls,
+                    ..Default::default()
+                })
+            }
+            BalancerPhase::DiscoverSwap => {
+                let mut accounts = Vec::new();
+                let mut pool_slots = Vec::new();
+                let mut external_slots = Vec::new();
+
+                for call in results
+                    .discovered
+                    .iter()
+                    .filter(|call| call.result.is_success())
+                {
+                    accounts.extend(
+                        call.access
+                            .accounts
+                            .iter()
+                            .copied()
+                            .filter(|addr| !addr.is_zero()),
+                    );
+                    for &(addr, slot) in &call.access.slots {
+                        if addr == self.pool_address {
+                            pool_slots.push(slot);
+                        } else if addr == self.vault {
+                            if !self.balance_slots.contains(&slot) {
+                                external_slots.push((addr, slot));
+                            }
+                        } else if !addr.is_zero() {
+                            external_slots.push((addr, slot));
+                        }
+                    }
+                }
+
+                accounts.sort_unstable();
+                accounts.dedup();
+                pool_slots.sort_unstable();
+                pool_slots.dedup();
+                external_slots.sort_unstable();
+                external_slots.dedup();
+
+                self.discovered_accounts = accounts.clone();
+                self.pool_slots = pool_slots;
+                self.external_slots = external_slots;
+
+                let mut verify: Vec<(Address, U256)> = self
+                    .balance_slots
+                    .iter()
+                    .map(|slot| (self.vault, *slot))
+                    .chain(
+                        self.pool_slots
+                            .iter()
+                            .map(|slot| (self.pool_address, *slot)),
+                    )
+                    .chain(self.external_slots.iter().copied())
+                    .collect();
+                verify.sort_unstable();
+                verify.dedup();
+
+                self.verified_slots = verify.clone();
                 self.phase = BalancerPhase::Verify;
                 ColdStartStep::Continue(ColdStartPlan {
-                    verify: discovered,
+                    accounts,
+                    verify,
                     ..Default::default()
                 })
             }
@@ -799,22 +1039,24 @@ impl AdapterColdStartPlanner for BalancerV2ColdStartPlanner {
                 )
             }
             None => {
-                // The pool address is the leading 20 bytes of the poolId, matching
-                // Balancer's poolId encoding (`address(20) | nonce/kind`).
-                let pool_address = Address::from_slice(&self.pool_id.as_slice()[..20]);
-                // Persist the discovered balance slots (slot-only; all on the
-                // vault) so the reactive `Swap` path can refresh exactly them.
-                // The discovered set is order-unspecified; sort for a stable,
-                // deduped record.
-                let mut balance_slots: Vec<U256> =
-                    self.verified_slots.iter().map(|(_, slot)| *slot).collect();
-                balance_slots.sort_unstable();
-                balance_slots.dedup();
+                // Persist the discovered balance, pool, and external slots so
+                // `state_dependencies` and reactive `Swap` paths have the full
+                // concrete read-set without claiming `whole_accounts`.
+                for account in std::iter::once(self.pool_address)
+                    .chain(self.discovered_accounts.iter().copied())
+                    .filter(|addr| !addr.is_zero())
+                {
+                    if !pool.state_addresses.contains(&account) {
+                        pool.state_addresses.push(account);
+                    }
+                }
                 pool.metadata = ProtocolMetadata::BalancerV2(BalancerV2Metadata {
                     vault: Some(self.vault),
-                    pool_address: Some(pool_address),
+                    pool_address: Some(self.pool_address),
                     tokens: self.tokens.clone(),
-                    balance_slots,
+                    balance_slots: self.balance_slots.clone(),
+                    pool_slots: self.pool_slots.clone(),
+                    external_slots: self.external_slots.clone(),
                     // The probed per-token cash locations (discover mode) or the
                     // carried map (verify-only mode) — drives reactive `Swap`
                     // event-sourcing.
@@ -831,6 +1073,7 @@ impl AdapterColdStartPlanner for BalancerV2ColdStartPlanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::PoolKey;
     use std::collections::HashMap;
 
     /// Minimal `StateView` over an in-memory `(address, slot) -> value` map.
@@ -1173,6 +1416,195 @@ mod tests {
                 swap_delta(t_in, 30, t_out, 20),
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn state_dependencies_declare_concrete_pool_and_external_slots_without_whole_accounts() {
+        let vault = addr(0xba);
+        let pool_addr = addr(0x77);
+        let rate_provider = addr(0x99);
+        let mut pid = [0u8; 32];
+        pid[..20].copy_from_slice(pool_addr.as_slice());
+        pid[20..22].copy_from_slice(&TWO_TOKEN_SPECIALIZATION.to_be_bytes());
+        let pool_id = B256::from(pid);
+
+        let vault_slot = U256::from(5_u64);
+        let pool_slot = U256::from(12_u64);
+        let ext_slot = U256::from(33_u64);
+
+        let meta = BalancerV2Metadata::default()
+            .with_vault(vault)
+            .with_pool_address(pool_addr)
+            .with_balance_slots([vault_slot])
+            .with_pool_slots([pool_slot])
+            .with_external_slots([(rate_provider, ext_slot)]);
+        let registration = PoolRegistration::new(PoolKey::BalancerV2(pool_id))
+            .with_state_address(vault)
+            .with_metadata(ProtocolMetadata::BalancerV2(meta));
+
+        let deps = BalancerV2Adapter::default().state_dependencies(&registration);
+        assert!(
+            deps.whole_accounts().is_empty(),
+            "BalancerV2 must not claim whole_accounts, got {:?}",
+            deps.whole_accounts()
+        );
+        assert!(deps.slots().contains(&StateSlot::new(vault, vault_slot)));
+        assert!(deps.slots().contains(&StateSlot::new(pool_addr, pool_slot)));
+        assert!(
+            deps.slots()
+                .contains(&StateSlot::new(rate_provider, ext_slot))
+        );
+        assert!(deps.associated_addresses().contains(&vault));
+        assert!(deps.associated_addresses().contains(&pool_addr));
+        assert!(deps.associated_addresses().contains(&rate_provider));
+    }
+
+    #[test]
+    fn planner_discovers_pool_and_external_slots_via_query_batch_swap() {
+        use crate::adapters::{
+            CallOutcome, ColdStartCallResult, SlotFetch, SlotOutcome, StorageAccessList,
+        };
+        use abi::getPoolTokensReturn;
+        use alloy_sol_types::SolCall;
+
+        let vault = addr(0xba);
+        let pool_addr = addr(0x77);
+        let rate_provider = addr(0x99);
+        let (t0, t1) = (addr(0x01), addr(0x02));
+        let mut pid = [0u8; 32];
+        pid[..20].copy_from_slice(pool_addr.as_slice());
+        pid[20..22].copy_from_slice(&TWO_TOKEN_SPECIALIZATION.to_be_bytes());
+        let pool_id = B256::from(pid);
+
+        let vault_slot = U256::from(5_u64);
+        let vault_cfg_slot = U256::from(6_u64);
+        let pool_slot = U256::from(12_u64);
+        let ext_slot = U256::from(33_u64);
+
+        let adapter = BalancerV2Adapter::default();
+        let mut reg = PoolRegistration::new(PoolKey::BalancerV2(pool_id))
+            .with_state_address(vault)
+            .with_metadata(ProtocolMetadata::BalancerV2(
+                BalancerV2Metadata::default().with_vault(vault),
+            ));
+        let mut planner = adapter
+            .cold_start_planner(&reg, ColdStartPolicy::Eager)
+            .unwrap();
+        let view = MapView(HashMap::from([(
+            (vault, vault_slot),
+            packed_two(5, 2000, 1000),
+        )]));
+
+        // Round 1: getPoolTokens
+        let plan1 = planner.initial_plan(&view);
+        assert_eq!(plan1.discover.len(), 1);
+        let gpts_out = Bytes::from(getPoolTokensCall::abi_encode_returns(
+            &getPoolTokensReturn {
+                tokens: vec![t0, t1],
+                balances: vec![U256::from(1000_u64), U256::from(2000_u64)],
+                lastChangeBlock: U256::from(5_u64),
+            },
+        ));
+        let step1 = planner.on_results(
+            &ColdStartResults {
+                discovered: vec![ColdStartCallResult::new(
+                    CallOutcome::Success {
+                        output: gpts_out,
+                        gas_used: 0,
+                    },
+                    StorageAccessList {
+                        slots: vec![(vault, vault_slot)],
+                        accounts: vec![vault],
+                        ..Default::default()
+                    },
+                )],
+                ..Default::default()
+            },
+            &view,
+        );
+        let ColdStartStep::Continue(plan2) = step1 else {
+            panic!("expected DiscoverSwap step");
+        };
+        assert_eq!(plan2.discover.len(), 2);
+
+        // Round 2: queryBatchSwap
+        let swap_out = Bytes::from(vec![0u8; 32]);
+        let step2 = planner.on_results(
+            &ColdStartResults {
+                discovered: vec![
+                    ColdStartCallResult::new(
+                        CallOutcome::Success {
+                            output: swap_out.clone(),
+                            gas_used: 0,
+                        },
+                        StorageAccessList {
+                            slots: vec![
+                                (vault, vault_slot),
+                                (vault, vault_cfg_slot),
+                                (pool_addr, pool_slot),
+                                (rate_provider, ext_slot),
+                            ],
+                            accounts: vec![vault, pool_addr, rate_provider],
+                            ..Default::default()
+                        },
+                    ),
+                    ColdStartCallResult::new(
+                        CallOutcome::Success {
+                            output: swap_out,
+                            gas_used: 0,
+                        },
+                        StorageAccessList::default(),
+                    ),
+                ],
+                ..Default::default()
+            },
+            &view,
+        );
+        let ColdStartStep::Continue(plan3) = step2 else {
+            panic!("expected Verify step");
+        };
+        assert!(plan3.verify.contains(&(vault, vault_slot)));
+        assert!(plan3.verify.contains(&(vault, vault_cfg_slot)));
+        assert!(plan3.verify.contains(&(pool_addr, pool_slot)));
+        assert!(plan3.verify.contains(&(rate_provider, ext_slot)));
+
+        // Round 3: Verify
+        let fetched = plan3
+            .verify
+            .iter()
+            .map(|&(address, slot)| SlotOutcome {
+                address,
+                slot,
+                fetch: SlotFetch::Value(U256::from(1_u64)),
+            })
+            .collect();
+        let step3 = planner.on_results(
+            &ColdStartResults {
+                fetched,
+                ..Default::default()
+            },
+            &view,
+        );
+        assert!(matches!(step3, ColdStartStep::Done));
+
+        let outcome = planner.finish(&mut reg, &ColdStartRunReport::default());
+        assert!(matches!(outcome, ColdStartOutcome::Ready(_)));
+        let ProtocolMetadata::BalancerV2(meta) = &reg.metadata else {
+            panic!("expected BalancerV2 metadata");
+        };
+        assert_eq!(meta.balance_slots, vec![vault_slot]);
+        assert_eq!(meta.pool_slots, vec![pool_slot]);
+        assert_eq!(
+            meta.external_slots,
+            vec![(rate_provider, ext_slot), (vault, vault_cfg_slot)]
+        );
+        let deps = adapter.state_dependencies(&reg);
+        assert!(deps.whole_accounts().is_empty());
+        assert!(deps.slots().contains(&StateSlot::new(pool_addr, pool_slot)));
+        assert!(
+            deps.slots()
+                .contains(&StateSlot::new(rate_provider, ext_slot))
         );
     }
 }

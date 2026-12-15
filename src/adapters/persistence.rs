@@ -418,6 +418,10 @@ enum PersistedMetadata {
         pool_address: Option<Address>,
         tokens: Vec<Address>,
         balance_slots: Vec<U256>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pool_slots: Vec<U256>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        external_slots: Vec<(Address, U256)>,
         token_cash: Vec<PersistedBalancerTokenBalance>,
     },
     Curve {
@@ -668,6 +672,8 @@ impl TryFrom<&PoolRegistration> for PersistedRegistration {
                     pool_address: metadata.pool_address,
                     tokens: metadata.tokens.clone(),
                     balance_slots: metadata.balance_slots.clone(),
+                    pool_slots: metadata.pool_slots.clone(),
+                    external_slots: metadata.external_slots.clone(),
                     token_cash: metadata
                         .token_cash
                         .iter()
@@ -775,12 +781,20 @@ impl TryFrom<PersistedRegistration> for PoolRegistration {
                 pool_address,
                 tokens,
                 balance_slots,
+                pool_slots,
+                external_slots,
                 token_cash,
             } if matches!(key, PoolKey::BalancerV2(_)) => {
                 check_limit("Balancer tokens", tokens.len(), MAX_POOL_TOKENS)?;
                 check_limit(
                     "Balancer balance slots",
                     balance_slots.len(),
+                    MAX_READ_SET_SLOTS,
+                )?;
+                check_limit("Balancer pool slots", pool_slots.len(), MAX_READ_SET_SLOTS)?;
+                check_limit(
+                    "Balancer external slots",
+                    external_slots.len(),
                     MAX_READ_SET_SLOTS,
                 )?;
                 check_limit(
@@ -793,6 +807,8 @@ impl TryFrom<PersistedRegistration> for PoolRegistration {
                     pool_address,
                     tokens,
                     balance_slots,
+                    pool_slots,
+                    external_slots,
                     token_cash: token_cash.into_iter().map(Into::into).collect(),
                 })
             }

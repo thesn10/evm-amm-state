@@ -1083,11 +1083,12 @@ async fn failed_shared_slot_resync_is_attributed_to_the_requesting_pool_handler(
 }
 
 #[test]
-fn balancer_dependencies_scope_vault_slots_but_cover_the_pool_contract() -> Result<()> {
+fn balancer_dependencies_scope_vault_and_pool_slots() -> Result<()> {
     let vault = Address::repeat_byte(0xe4);
     let pool_address = Address::repeat_byte(0xc4);
     let pool_id = balancer_pool_id(2, 0xc4);
     let balance_slot = U256::from(0x44_u64);
+    let pool_slot = U256::from(0x55_u64);
     let adapter = Arc::new(BalancerV2Adapter::default());
     let mut registry = AdapterRegistry::new();
     registry.register_adapter(adapter.clone())?;
@@ -1097,7 +1098,8 @@ fn balancer_dependencies_scope_vault_slots_but_cover_the_pool_contract() -> Resu
             BalancerV2Metadata::default()
                 .with_vault(vault)
                 .with_pool_address(pool_address)
-                .with_balance_slots([balance_slot]),
+                .with_balance_slots([balance_slot])
+                .with_pool_slots([pool_slot]),
         ));
     registration.event_sources = adapter.event_sources(&registration);
     registry.register_pool(registration)?;
@@ -1120,9 +1122,16 @@ fn balancer_dependencies_scope_vault_slots_but_cover_the_pool_contract() -> Resu
     assert_eq!(
         engine
             .ownership()
-            .pools_for_slot(StateSlot::new(pool_address, U256::from(999))),
+            .pools_for_slot(StateSlot::new(pool_address, pool_slot)),
         vec![instance],
-        "the exclusive pool contract is a whole-account dependency"
+        "the discovered pool-contract slot is owned by the pool"
+    );
+    assert!(
+        engine
+            .ownership()
+            .pools_for_slot(StateSlot::new(pool_address, U256::from(999)))
+            .is_empty(),
+        "an unknown pool-contract slot is not claimed as a whole account"
     );
     Ok(())
 }
@@ -2113,7 +2122,10 @@ async fn sync_engine_eviction_purges_exclusive_state_only() -> Result<()> {
         removed.eviction().policy(),
         evm_amm_state::adapters::AmmEvictionPolicy::Exclusive
     );
-    assert_eq!(removed.eviction().purged_accounts(), &[curve_pool]);
+    assert_eq!(
+        removed.eviction().purged_accounts(),
+        &[Address::repeat_byte(0xa0), curve_pool]
+    );
     assert_eq!(
         removed.eviction().purged_slots(),
         &[StateSlot::new(vault, slot_a)]

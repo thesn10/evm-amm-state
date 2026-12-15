@@ -1775,6 +1775,13 @@ pub struct BalancerV2Metadata {
     /// balance-mapping layout or doing lossy event-delta arithmetic. Empty
     /// until the discover→verify cold-start runs.
     pub balance_slots: Vec<U256>,
+    /// Pool-contract storage slots discovered by tracing `queryBatchSwap`
+    /// during cold-start (fee, weights, amplification, scaling factors, etc.).
+    pub pool_slots: Vec<U256>,
+    /// External contract storage slots touched by `queryBatchSwap` during
+    /// cold-start (e.g. rate providers, `ProtocolFeesCollector`, or immutable
+    /// vault config slots outside `balance_slots`).
+    pub external_slots: Vec<(Address, U256)>,
     /// Per-token vault `cash`-balance locations (see [`BalancerTokenBalance`]),
     /// derived by the discover cold-start's probe.
     ///
@@ -1811,6 +1818,21 @@ impl BalancerV2Metadata {
     /// Set (replace) the discovered vault balance storage slots.
     pub fn with_balance_slots(mut self, balance_slots: impl IntoIterator<Item = U256>) -> Self {
         self.balance_slots = balance_slots.into_iter().collect();
+        self
+    }
+
+    /// Set (replace) the discovered pool-contract storage slots.
+    pub fn with_pool_slots(mut self, pool_slots: impl IntoIterator<Item = U256>) -> Self {
+        self.pool_slots = pool_slots.into_iter().collect();
+        self
+    }
+
+    /// Set (replace) the discovered external contract storage slots.
+    pub fn with_external_slots(
+        mut self,
+        external_slots: impl IntoIterator<Item = (Address, U256)>,
+    ) -> Self {
+        self.external_slots = external_slots.into_iter().collect();
         self
     }
 
