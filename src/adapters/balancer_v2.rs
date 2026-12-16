@@ -103,24 +103,14 @@ fn build_query_batch_swap_calldata(
 fn build_swap_discover_calls(
     vault: Address,
     pool_id: B256,
-    pool_address: Address,
     tokens: &[Address],
     balances: &[U256],
 ) -> Vec<ColdStartCall> {
-    let mut non_bpt: Vec<(Address, U256)> = tokens
+    let non_bpt: Vec<(Address, U256)> = tokens
         .iter()
         .copied()
         .zip(balances.iter().copied())
-        .filter(|(token, balance)| *token != pool_address && !balance.is_zero())
         .collect();
-    if non_bpt.len() < 2 {
-        non_bpt = tokens
-            .iter()
-            .copied()
-            .zip(balances.iter().copied())
-            .filter(|(_, balance)| !balance.is_zero())
-            .collect();
-    }
     if non_bpt.len() < 2 {
         return Vec::new();
     }
@@ -867,7 +857,6 @@ impl AdapterColdStartPlanner for BalancerV2ColdStartPlanner {
                 let swap_calls = build_swap_discover_calls(
                     self.vault,
                     self.pool_id,
-                    self.pool_address,
                     &self.tokens,
                     &self.balances,
                 );
@@ -896,11 +885,7 @@ impl AdapterColdStartPlanner for BalancerV2ColdStartPlanner {
                 let mut pool_slots = Vec::new();
                 let mut external_slots = Vec::new();
 
-                for call in results
-                    .discovered
-                    .iter()
-                    .filter(|call| call.result.is_success())
-                {
+                for call in &results.discovered {
                     accounts.extend(
                         call.access
                             .accounts
@@ -1606,5 +1591,101 @@ mod tests {
             deps.slots()
                 .contains(&StateSlot::new(rate_provider, ext_slot))
         );
+    }
+
+    #[test]
+    fn swap_discover_calls_include_bpt_and_zero_balance_tokens() {
+        let (vault, pool_addr) = (addr(0xba), addr(0x77));
+        let pid = pool_id(0);
+        let tokens = [pool_addr, addr(0x01), addr(0x02)];
+        let balances = [U256::from(1_u64) << 100, U256::from(5_u64), U256::ZERO];
+        assert_eq!(
+            build_swap_discover_calls(vault, pid, &tokens, &balances).len(),
+            3
+        );
+
+        let empty = [U256::ZERO, U256::ZERO];
+        assert_eq!(
+            build_swap_discover_calls(vault, pid, &tokens[1..], &empty).len(),
+            2
+        );
+        assert!(build_swap_discover_calls(vault, pid, &tokens[..1], &balances[..1]).is_empty());
+    }
+
+    #[test]
+    fn discover_swap_collects_slots_from_reverted_calls() {
+        use crate::adapters::{CallOutcome, ColdStartCallResult, StorageAccessList};
+        use abi::getPoolTokensReturn;
+        use alloy_sol_types::SolCall;
+
+        let vault = addr(0xba);
+        let pool_addr = addr(0x77);
+        let (vault_slot, pool_slot) = (U256::from(5_u64), U256::from(12_u64));
+        let mut pid = [0u8; 32];
+        pid[..20].copy_from_slice(pool_addr.as_slice());
+        pid[20..22].copy_from_slice(&TWO_TOKEN_SPECIALIZATION.to_be_bytes());
+        let reg = PoolRegistration::new(PoolKey::BalancerV2(B256::from(pid)))
+            .with_state_address(vault)
+            .with_metadata(ProtocolMetadata::BalancerV2(
+                BalancerV2Metadata::default().with_vault(vault),
+            ));
+        let mut planner = BalancerV2Adapter::default()
+            .cold_start_planner(&reg, ColdStartPolicy::Eager)
+            .unwrap();
+        let view = MapView(HashMap::from([(
+            (vault, vault_slot),
+            packed_two(5, 2000, 1000),
+        )]));
+        planner.initial_plan(&view);
+        let gpts_out = Bytes::from(getPoolTokensCall::abi_encode_returns(
+            &getPoolTokensReturn {
+                tokens: vec![addr(0x01), addr(0x02)],
+                balances: vec![U256::ZERO, U256::ZERO],
+                lastChangeBlock: U256::from(5_u64),
+            },
+        ));
+        let step1 = planner.on_results(
+            &ColdStartResults {
+                discovered: vec![ColdStartCallResult::new(
+                    CallOutcome::Success {
+                        output: gpts_out,
+                        gas_used: 0,
+                    },
+                    StorageAccessList {
+                        slots: vec![(vault, vault_slot)],
+                        accounts: vec![vault],
+                        ..Default::default()
+                    },
+                )],
+                ..Default::default()
+            },
+            &view,
+        );
+        let ColdStartStep::Continue(plan2) = step1 else {
+            panic!("expected DiscoverSwap step");
+        };
+        assert_eq!(plan2.discover.len(), 2);
+
+        let step2 = planner.on_results(
+            &ColdStartResults {
+                discovered: vec![ColdStartCallResult::new(
+                    CallOutcome::Revert {
+                        output: Bytes::new(),
+                        gas_used: 0,
+                    },
+                    StorageAccessList {
+                        slots: vec![(pool_addr, pool_slot)],
+                        accounts: vec![pool_addr],
+                        ..Default::default()
+                    },
+                )],
+                ..Default::default()
+            },
+            &view,
+        );
+        let ColdStartStep::Continue(plan3) = step2 else {
+            panic!("expected Verify step");
+        };
+        assert!(plan3.verify.contains(&(pool_addr, pool_slot)));
     }
 }
