@@ -1944,6 +1944,8 @@ impl PreparedPoolJob {
                     ColdStartOutcome::ReadyWithDeferred(_, deferred) => deferred,
                     outcome => return Err(PreparedColdStartError::NotReady(Box::new(outcome))),
                 };
+                let accounts =
+                    retain_declared_accounts(self.adapter.as_ref(), &pool, &self.account_patch)?;
                 let prepared = AmmPreparedPoolState::new(
                     pool,
                     self.baseline,
@@ -1952,7 +1954,7 @@ impl PreparedPoolJob {
                     }),
                 )
                 .map_err(PreparedColdStartError::Prepared)?
-                .with_accounts(self.account_patch.clone())
+                .with_accounts(accounts)
                 .with_deferred(deferred);
                 Ok(PreparedPoolStep::Done(Box::new(prepared)))
             }
@@ -1977,6 +1979,35 @@ fn same_prepared_plan(left: &ColdStartPlan, right: &ColdStartPlan) -> bool {
                     && left.calldata == right.calldata
                     && left.restrict_to == right.restrict_to
             })
+}
+
+/// Discover rounds capture every touched contract (coinbase, routers); only declared ones may ship.
+#[cfg(feature = "live-runtime")]
+fn retain_declared_accounts(
+    adapter: &dyn super::AmmAdapter,
+    pool: &PoolRegistration,
+    patch: &PreparedAccountPatch,
+) -> Result<PreparedAccountPatch, PreparedColdStartError> {
+    let mut declared: HashSet<Address> = adapter
+        .code_seeds(pool)
+        .map_err(PreparedColdStartError::CodeSeed)?
+        .into_iter()
+        .map(|seed| seed.address)
+        .collect();
+    declared.extend(adapter.verified_code_targets(pool));
+    declared.extend(adapter.state_dependencies(pool).associated_addresses());
+    declared.extend(pool.state_addresses.iter().copied());
+    let values = patch
+        .values()
+        .iter()
+        .filter(|value| declared.contains(&value.address()))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(PreparedAccountPatch::new(
+        patch.block_hash(),
+        patch.verified_at_block(),
+        values,
+    ))
 }
 
 #[cfg(feature = "live-runtime")]
@@ -3411,7 +3442,7 @@ mod hydration_tests {
             }
 
             fn state_dependencies(&self, _pool: &PoolRegistration) -> PoolStateDependencies {
-                PoolStateDependencies::default()
+                PoolStateDependencies::default().with_associated_addresses(vec![self.target])
             }
 
             fn cold_start_planner(
@@ -3499,6 +3530,7 @@ mod hydration_tests {
         }
 
         let target = Address::repeat_byte(0x42);
+        let coinbase = Address::repeat_byte(0x99);
         let discovered_slot = U256::from(7u64);
         let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
         let code_hash = keccak256(&code);
@@ -3541,7 +3573,10 @@ mod hydration_tests {
                     },
                     access,
                 }],
-                accounts: vec![PreparedAccountValue::new(target, proof, code_clone.clone())],
+                accounts: vec![
+                    PreparedAccountValue::new(target, proof.clone(), code_clone.clone()),
+                    PreparedAccountValue::new(coinbase, proof, code_clone.clone()),
+                ],
             })
         });
 
