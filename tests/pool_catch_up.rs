@@ -7,6 +7,8 @@ mod chain;
 mod recovery;
 #[path = "pool_catch_up/repairs.rs"]
 mod repairs;
+#[path = "pool_catch_up/scale.rs"]
+mod scale;
 #[path = "pool_catch_up/silence.rs"]
 mod silence;
 #[path = "pool_catch_up/v3.rs"]
@@ -84,6 +86,7 @@ async fn runtime(chain: &Chain, concurrency: usize) -> Result<AmmRuntimeHandle> 
     registry.register_adapter(Arc::new(WatchedAdapter(watched::SHARED)))?;
     registry.register_adapter(Arc::new(WatchedAdapter(watched::SHARED_WATCHED)))?;
     registry.register_adapter(Arc::new(WatchedAdapter(watched::CONFLICTING)))?;
+    registry.register_adapter(Arc::new(scale::IndexedAdapter))?;
     registry.register_adapter(Arc::new(ConcentratedLiquidityAdapter::default()))?;
     let runtime = AmmRuntime::spawn(
         cache,
@@ -94,7 +97,9 @@ async fn runtime(chain: &Chain, concurrency: usize) -> Result<AmmRuntimeHandle> 
     runtime
         .attach_cold_start_worker(
             provider,
-            AmmColdStartWorkerConfig::default().with_max_concurrency(concurrency),
+            AmmColdStartWorkerConfig::default()
+                .with_max_concurrency(concurrency)
+                .with_queue_capacity(usize::MAX),
         )
         .await?;
     Ok(runtime)
