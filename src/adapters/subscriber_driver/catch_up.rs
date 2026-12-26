@@ -243,6 +243,7 @@ where
                 (*block, filters)
             })
             .collect::<Vec<_>>();
+        let limit = self.read_limit();
         let provider = self.subscriber.provider().clone();
         let stats = Arc::clone(&self.stats);
         // Pinned to each block's hash: a lagging node fails instead of returning too few logs.
@@ -250,7 +251,7 @@ where
             .map(|(block, filters)| {
                 let (provider, stats) = (provider.clone(), Arc::clone(&stats));
                 async move {
-                    fetch_block_logs(&provider, &stats, &block, filters)
+                    fetch_block_logs(&provider, &stats, &block, filters, limit)
                         .await
                         .map(|logs| (block, logs))
                 }

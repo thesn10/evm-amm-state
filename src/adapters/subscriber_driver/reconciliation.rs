@@ -12,8 +12,21 @@ where
         block: &BlockRef,
         filters: Vec<Filter>,
     ) -> Result<BTreeMap<u64, RpcLog>, AmmSubscriberDriverError> {
-        fetch_block_logs(self.subscriber.provider(), &self.stats, block, filters).await
+        let limit = self.read_limit();
+        let provider = self.subscriber.provider();
+        fetch_block_logs(provider, &self.stats, block, filters, limit).await
     }
+}
+
+/// Bound one provider read of canonical delivery.
+pub(super) async fn within<F: std::future::IntoFuture>(
+    limit: Duration,
+    read: &str,
+    future: F,
+) -> Result<F::Output, AmmSubscriberDriverError> {
+    tokio::time::timeout(limit, future).await.map_err(|_| {
+        AmmSubscriberDriverError::Provider(format!("{read} did not answer within {limit:?}"))
+    })
 }
 
 pub(super) async fn fetch_block_logs<P: Provider<Ethereum> + Clone>(
@@ -21,6 +34,7 @@ pub(super) async fn fetch_block_logs<P: Provider<Ethereum> + Clone>(
     stats: &AmmSubscriberDriverCounters,
     block: &BlockRef,
     filters: Vec<Filter>,
+    limit: Duration,
 ) -> Result<BTreeMap<u64, RpcLog>, AmmSubscriberDriverError> {
     // Parallel preparation does not collapse these into one billable call.
     // No tasks outlive this future; dropping it cancels remaining waiters.
@@ -29,13 +43,19 @@ pub(super) async fn fetch_block_logs<P: Provider<Ethereum> + Clone>(
             let provider = provider.clone();
             async move {
                 AmmSubscriberDriverCounters::add(&stats.reconciliation_requests, 1);
-                provider.get_logs(&filter.at_block_hash(block.hash)).await
+                let filter = filter.at_block_hash(block.hash);
+                within(
+                    limit,
+                    "canonical log reconciliation",
+                    provider.get_logs(&filter),
+                )
+                .await
             }
         })
         .buffered(4);
     let mut logs = BTreeMap::new();
     while let Some(result) = reads.next().await {
-        let fetched = result.map_err(|_| {
+        let fetched = result?.map_err(|_| {
             AmmSubscriberDriverError::Provider("canonical log reconciliation RPC failed".to_owned())
         })?;
         AmmSubscriberDriverCounters::add(&stats.reconciliation_logs_fetched, fetched.len() as u64);

@@ -83,6 +83,7 @@ struct State {
     reads: Vec<Read>,
     hook: Option<Hook>,
     delay: Duration,
+    muted: bool,
     salt: u64,
     next_subscription: u64,
 }
@@ -109,6 +110,7 @@ impl Chain {
                 reads: Vec::new(),
                 hook: None,
                 delay: Duration::ZERO,
+                muted: false,
                 salt: 0,
                 next_subscription: 1,
             })),
@@ -188,7 +190,9 @@ impl Chain {
                 state: database,
             },
         );
-        state.announce(&header, &logs);
+        if !state.muted {
+            state.announce(&header, &logs);
+        }
         header
     }
 
@@ -201,6 +205,17 @@ impl Chain {
             log.removed = true;
             state.announce_log(&log);
         }
+    }
+
+    /// While muted, blocks are mined without announcing them; requests are still answered.
+    pub fn mute(&self, muted: bool) {
+        self.state.lock().unwrap().muted = muted;
+    }
+
+    pub fn announce_head(&self) {
+        let state = self.state.lock().unwrap();
+        let head = state.blocks.last_key_value().unwrap().1;
+        state.announce(&head.header, &head.logs);
     }
 
     pub fn disconnect(&self) {
@@ -300,7 +315,7 @@ impl Chain {
 }
 
 impl State {
-    fn announce(&mut self, header: &RpcHeader, logs: &[RpcLog]) {
+    fn announce(&self, header: &RpcHeader, logs: &[RpcLog]) {
         for subscription in self.subscriptions.iter().filter(|sub| sub.filter.is_none()) {
             subscription.notify(serde_json::to_value(header).unwrap());
         }

@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a new driver, which continues after that block. A jump the driver cannot walk
   (a replaced block, or a gap longer than its retained history) delivers the
   newest header alone, so the pools reload in place.
+- The subscriber driver ends instead of standing still: without a head for
+  `AmmSubscriberDriverConfig::with_block_time` (12 s by default) plus one read
+  limit it asks for the latest block number and fails when the block does not
+  follow (`AmmSubscriberDriverError::MissingHead`). Delivery reads are bounded by
+  `SubscriberConfig::canonical_head_request_timeout`.
 - Queued cold starts, discoveries and repairs load at the block that is current
   when a worker starts them, not when they were queued, and a started job runs
   its remaining rounds before new jobs of its class.

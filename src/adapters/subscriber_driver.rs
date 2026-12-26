@@ -10,11 +10,13 @@ mod filters;
 #[cfg(feature = "ingress-timing")]
 pub mod observation;
 mod reconciliation;
+mod silence;
 #[cfg(feature = "uniswap-v3")]
 mod staking;
 pub(crate) use catch_up::AmmLoadedOwner;
 use catch_up::{DeliveryHold, PauseRequest};
 use filters::reconciliation_filters;
+use silence::AmmHeadWatch;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -121,6 +123,7 @@ pub struct AmmSubscriberDriverConfig {
     max_addresses_per_get_logs: usize,
     preconfirmation_rejection_policy: AmmPreconfirmationRejectionPolicy,
     canonical_log_source: CanonicalLogSource,
+    block_time: Duration,
     #[cfg(feature = "ingress-timing")]
     input_timing: bool,
     #[cfg(feature = "ingress-timing")]
@@ -134,6 +137,7 @@ impl Default for AmmSubscriberDriverConfig {
             max_addresses_per_get_logs: 256,
             preconfirmation_rejection_policy: AmmPreconfirmationRejectionPolicy::FailDriver,
             canonical_log_source: CanonicalLogSource::default(),
+            block_time: Duration::from_secs(12),
             #[cfg(feature = "ingress-timing")]
             input_timing: false,
             #[cfg(feature = "ingress-timing")]
@@ -171,6 +175,21 @@ impl AmmSubscriberDriverConfig {
     #[cfg(feature = "ingress-timing")]
     pub const fn reconciliation_observation_enabled(&self) -> bool {
         self.reconciliation_observation
+    }
+
+    /// The chain's block time, 12 seconds by default.
+    ///
+    /// Without a head for this long plus one read limit
+    /// (`SubscriberConfig::canonical_head_request_timeout`), the driver asks for
+    /// the latest block number and fails if the chain went on without it.
+    pub const fn with_block_time(mut self, block_time: Duration) -> Self {
+        self.block_time = block_time;
+        self
+    }
+
+    /// Configured block time.
+    pub const fn block_time(&self) -> Duration {
+        self.block_time
     }
 
     /// Set the bounded subscriber-control capacity.
@@ -271,6 +290,8 @@ pub enum AmmSubscriberDriverError {
     Provider(String),
     /// A required canonical block was unavailable.
     MissingBlock(u64),
+    /// The node has this block, but the subscription did not announce a head.
+    MissingHead(u64),
     /// A provider-supplied parent did not form an exact descending hash lineage.
     InvalidCanonicalLineage(&'static str),
     /// A replacement branch diverged before the driver's retained canonical history.
@@ -312,6 +333,12 @@ impl fmt::Display for AmmSubscriberDriverError {
             Self::Subscriber(error) => write!(f, "AMM subscriber failed: {error}"),
             Self::Owner(error) => write!(f, "AMM subscriber owner failed: {error}"),
             Self::Provider(error) => write!(f, "AMM subscriber reconciliation failed: {error}"),
+            Self::MissingHead(block) => {
+                write!(
+                    f,
+                    "no head was announced although the node has block {block}"
+                )
+            }
             Self::MissingBlock(block) => {
                 write!(
                     f,
@@ -962,6 +989,8 @@ where
         log_stream_floor: 0,
         pause_requests: VecDeque::new(),
         hold: DeliveryHold::default(),
+        block_time: config.block_time,
+        head_watch: AmmHeadWatch::new(config.block_time),
     };
     tokio::spawn(actor.run(AmmSubscriberLink(control.commands.downgrade())));
     Ok((
@@ -1014,6 +1043,8 @@ struct AlloyAmmSubscriberDriver<P> {
     log_stream_floor: u64,
     pause_requests: VecDeque<PauseRequest>,
     hold: DeliveryHold,
+    block_time: Duration,
+    head_watch: AmmHeadWatch,
 }
 
 const RETAINED_CANONICAL_LINEAGE: usize = 65;
@@ -1091,40 +1122,26 @@ where
                 continue;
             }
 
-            // A block waiting on stragglers needs the loop to wake when its
-            // grace window expires, not only when the next batch arrives.
-            // `next_batch` is documented cancellation-safe — dropping it while
-            // pending must not discard a complete input — so racing it against
-            // a deadline cannot lose delivery.
-            let outcome = match self.next_seal_deadline() {
-                Some(deadline) => {
-                    let mut control = Box::pin(self.commands.recv());
-                    let polled = tokio::time::timeout_at(
-                        deadline.into(),
-                        self.subscriber.next_scoped_batch_or(control.as_mut()),
-                    )
-                    .await;
-                    drop(control);
-                    match polled {
-                        Ok(outcome) => outcome?,
-                        Err(_elapsed) => {
-                            let now = Instant::now();
-                            self.drain_sealable(now, Duration::ZERO).await?;
-                            continue;
-                        }
-                    }
-                }
-                None => {
-                    let mut control = Box::pin(self.commands.recv());
-                    let outcome = self
-                        .subscriber
-                        .next_scoped_batch_or(control.as_mut())
-                        .await?;
-                    drop(control);
-                    outcome
-                }
+            // The loop also wakes when a block waiting on stragglers or the next head is due.
+            // `next_batch` is documented cancellation-safe — dropping it while pending
+            // must not discard a complete input — so racing it cannot lose delivery.
+            let seal = self
+                .next_seal_deadline()
+                .map(tokio::time::Instant::from_std);
+            let deadline = seal.into_iter().chain(self.head_due()).min();
+            let mut control = Box::pin(self.commands.recv());
+            let poll = self.subscriber.next_scoped_batch_or(control.as_mut());
+            let polled = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, poll).await,
+                None => Ok(poll.await),
             };
-            match outcome {
+            drop(control);
+            let Ok(outcome) = polled else {
+                self.drain_sealable(Instant::now(), Duration::ZERO).await?;
+                self.check_silent_head().await?;
+                continue;
+            };
+            match outcome? {
                 SubscriberDriverPoll::Control(Some(command)) => {
                     if self.handle_control(command).await? {
                         return Ok(());
@@ -1224,7 +1241,9 @@ where
             return Err(AmmSubscriberDriverError::TransactionInProgress);
         }
         self.prepare_event_only_sources(&plans).await?;
-        let epochs = match self.stage_and_reconcile(&plans, point).await {
+        let limit = self.read_limit();
+        let reconciled = self.stage_and_reconcile(&plans, point);
+        let epochs = match reconciliation::within(limit, "owner adoption", reconciled).await? {
             // The block was replaced meanwhile: the next head does not connect to it, which
             // makes the runtime reload its pools.
             Err(error) if self.is_replaced_block(&error) => {
@@ -1254,6 +1273,7 @@ where
             self.log_stream_floor = u64::MAX;
         }
         self.interest_revision = interest_revision;
+        self.expect_head();
         self.resume(point);
         Ok(())
     }
@@ -1608,6 +1628,9 @@ where
             &self.stats.canonical_headers_ingested,
             headers.len() as u64,
         );
+        if !headers.is_empty() {
+            self.expect_head();
+        }
         headers.sort_by_key(|header| header.inner.number);
         if !self.buffers_subscription_logs() {
             for header in headers {
@@ -2146,11 +2169,10 @@ where
                 });
             }
             AmmSubscriberDriverCounters::add(&self.stats.lineage_parent_requests, 1);
-            let parent = self
-                .subscriber
-                .provider()
-                .get_block_by_hash(current.inner.parent_hash)
-                .await
+            let provider = self.subscriber.provider();
+            let request = provider.get_block_by_hash(current.inner.parent_hash);
+            let parent = reconciliation::within(self.read_limit(), "parent block", request)
+                .await?
                 .map_err(|error| AmmSubscriberDriverError::Provider(error.to_string()))?
                 .ok_or(AmmSubscriberDriverError::MissingBlock(parent_number))?;
             let parent = parent.header().clone();
@@ -2554,6 +2576,10 @@ mod tests {
                     log_stream_floor: 0,
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
+                    block_time: Duration::from_secs(12),
+                    head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
+                        Duration::from_secs(12),
+                    ),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3143,6 +3169,10 @@ mod tests {
                     log_stream_floor: 0,
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
+                    block_time: Duration::from_secs(12),
+                    head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
+                        Duration::from_secs(12),
+                    ),
                 };
 
                 let attach = runtime.attach_subscriber_control(control);
@@ -3238,6 +3268,10 @@ mod tests {
                     log_stream_floor: 0,
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
+                    block_time: Duration::from_secs(12),
+                    head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
+                        Duration::from_secs(12),
+                    ),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3335,6 +3369,10 @@ mod tests {
                     log_stream_floor: 0,
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
+                    block_time: Duration::from_secs(12),
+                    head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
+                        Duration::from_secs(12),
+                    ),
                 };
 
                 driver.deliver_through(old_501).await?;
@@ -3460,6 +3498,10 @@ mod tests {
                     log_stream_floor: 0,
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
+                    block_time: Duration::from_secs(12),
+                    head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
+                        Duration::from_secs(12),
+                    ),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -4092,6 +4134,10 @@ mod tests {
             log_stream_floor: 0,
             pause_requests: VecDeque::new(),
             hold: DeliveryHold::default(),
+            block_time: Duration::from_secs(12),
+            head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(Duration::from_secs(
+                12,
+            )),
         };
         {
             let attach = runtime.attach_subscriber_control(control);

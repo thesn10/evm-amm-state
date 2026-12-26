@@ -7,6 +7,8 @@ mod chain;
 mod recovery;
 #[path = "pool_catch_up/repairs.rs"]
 mod repairs;
+#[path = "pool_catch_up/silence.rs"]
+mod silence;
 #[path = "pool_catch_up/v3.rs"]
 mod v3;
 #[path = "pool_catch_up/watched.rs"]
