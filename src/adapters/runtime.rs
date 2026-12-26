@@ -499,7 +499,7 @@ pub enum PoolRuntimeState {
     Removing,
     /// No runtime ownership remains for this generation.
     Removed,
-    /// The current pre-searchable attempt failed; retry is explicit.
+    /// Loading gave up for good; only an explicit request tries again.
     Failed,
 }
 
@@ -531,8 +531,14 @@ impl PoolRuntimeState {
             (self, next),
             (Self::Discovered, Self::Queued)
                 | (Self::Queued, Self::Hydrating | Self::Failed)
-                | (Self::Hydrating, Self::CatchingUp | Self::Failed)
-                | (Self::CatchingUp, Self::Searchable | Self::Failed)
+                | (
+                    Self::Hydrating,
+                    Self::CatchingUp | Self::Queued | Self::Failed
+                )
+                | (
+                    Self::CatchingUp,
+                    Self::Searchable | Self::Queued | Self::Failed
+                )
                 | (
                     Self::Searchable,
                     Self::Live | Self::CatchingUp | Self::Degraded
@@ -1168,6 +1174,14 @@ impl RuntimeLifecycleMap {
         self.pools.insert(pool, state);
     }
 
+    /// Drop removed generations of `keys`.
+    #[cfg(feature = "live-runtime")]
+    pub(crate) fn forget_removed_pools(&mut self, keys: &std::collections::BTreeSet<PoolKey>) {
+        self.pools.retain(|pool, state| {
+            *state != PoolRuntimeState::Removed || !keys.contains(pool.key())
+        });
+    }
+
     /// Set the latest state of an adapter instance.
     pub fn set_adapter(&mut self, adapter: AdapterInstanceId, state: OwnerRuntimeState) {
         self.adapters.insert(adapter, state);
@@ -1576,10 +1590,10 @@ pub enum AmmRuntimeEventKind {
         /// Completed work attempt.
         work: RuntimeWorkId,
     },
-    /// Required repair was discarded because its canonical target changed.
-    /// The pool remains degraded; replacement work waits for a fresh target.
+    /// An attempt was discarded because its canonical target changed.
+    /// The pool stays queued or degraded; replacement work uses a fresh target.
     WorkSuperseded {
-        /// Obsolete repair attempt.
+        /// Obsolete attempt.
         work: RuntimeWorkId,
         /// Block the discarded artifact targeted.
         target: AmmStatePoint,

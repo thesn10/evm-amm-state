@@ -137,12 +137,16 @@ impl AdapterColdStartPlanner for Planner {
     fn finish(
         &mut self,
         pool: &mut PoolRegistration,
-        _report: &ColdStartRunReport,
+        run: &ColdStartRunReport,
     ) -> ColdStartOutcome {
         pool.status = PoolStatus::Ready;
         let mut report = ColdStartReport::new(pool.key.clone(), self.policy);
         report.status = PoolStatus::Ready;
         report.verified_slots = SLOTS.map(|slot| (self.address, slot)).to_vec();
+        if run.failed_slots > 0 {
+            let slots = report.verified_slots.clone();
+            return ColdStartOutcome::NeedsRepair(report, RepairAction::VerifySlots(slots));
+        }
         ColdStartOutcome::Ready(report)
     }
 }

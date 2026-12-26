@@ -3471,7 +3471,8 @@ async fn resumable_fallback_merges_incomplete_v2_metadata_and_publishes() -> Res
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_fails() -> Result<()> {
+async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_loads_again()
+-> Result<()> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut cache = setup_cache().await;
@@ -3524,23 +3525,22 @@ async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_fai
             .await??;
             assert_eq!(runtime.latest_snapshot().point().block_number(), 501);
 
+            assertions.push_success(&encoded_words([
+                U256::from_be_slice(Address::repeat_byte(0xa0).as_slice()),
+                U256::from_be_slice(Address::repeat_byte(0xa1).as_slice()),
+                U256::from(33) | (U256::from(44) << 112),
+            ]));
+            assertions.push_success(&v2_account_fields());
             transport.release_one();
             let mut status = runtime.subscribe_status();
             tokio::time::timeout(std::time::Duration::from_millis(250), async {
-                while status.borrow().pool_state(queued[0].pool())
-                    != Some(evm_amm_state::adapters::PoolRuntimeState::Failed)
-                {
+                while status.borrow().active_work(queued[0].work()).is_some() {
                     status.changed().await.expect("runtime remains alive");
                 }
             })
             .await?;
             assert_eq!(runtime.latest_snapshot().registry().pool_count(), 0);
-            assert!(
-                runtime
-                    .latest_status()
-                    .active_work(queued[0].work())
-                    .is_none()
-            );
+            assert!(runtime.latest_status().failures().next().is_none());
             let call = transport
                 .requests()
                 .into_iter()
@@ -3560,19 +3560,6 @@ async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_fai
             );
             assert!(account_fields.1.contains("\"requireCanonical\":true"));
 
-            assertions.push_success(&encoded_words([
-                U256::from_be_slice(Address::repeat_byte(0xa0).as_slice()),
-                U256::from_be_slice(Address::repeat_byte(0xa1).as_slice()),
-                U256::from(33) | (U256::from(44) << 112),
-            ]));
-            assertions.push_success(&v2_account_fields());
-            let retry = runtime
-                .queue_cold_start(
-                    vec![complete_v2_registration(pool)],
-                    AmmColdStartOptions::default(),
-                )
-                .await?;
-            assert_eq!(retry[0].pool().generation(), PoolGeneration::new(1));
             transport.release_one();
             let mut snapshots = runtime.subscribe_snapshots();
             tokio::time::timeout(std::time::Duration::from_millis(250), async {
@@ -3586,7 +3573,7 @@ async fn blocked_cold_start_does_not_block_canonical_ingest_and_stale_result_fai
                     .latest_snapshot()
                     .registry()
                     .pool_instance(&PoolKey::UniswapV2(pool)),
-                Some(retry[0].pool())
+                Some(queued[0].pool())
             );
             let requests = transport.requests();
             assert!(requests.iter().any(|(method, params)| {

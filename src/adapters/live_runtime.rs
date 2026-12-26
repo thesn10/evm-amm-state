@@ -1,5 +1,6 @@
 //! Feature-gated asynchronous owner of canonical AMM cache state.
 
+mod attempt;
 #[cfg(test)]
 mod canonical_logs;
 mod reorg;
@@ -24,6 +25,8 @@ use evm_fork_cache::reactive::{
 };
 use evm_fork_cache::{AccountPatch, BlockContextError, StateUpdate};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+pub(crate) use attempt::AmmAttemptError;
 
 use super::cold_start_scheduler::{
     AmmColdStartJob, AmmColdStartOptions, AmmColdStartTarget, AmmColdStartWorkerConfig,
@@ -1329,7 +1332,6 @@ impl AmmRuntime {
             pending_pool_followup: BTreeMap::new(),
             pending_followup_intents: BTreeMap::new(),
             pending_pool_work: BTreeMap::new(),
-            cold_start_retries: BTreeMap::new(),
             registration_evidence,
             registration_revalidation: BTreeMap::new(),
             pending_revalidations: BTreeMap::new(),
@@ -2074,13 +2076,13 @@ impl AmmRuntimeHandle {
     pub(crate) async fn fail_scheduled_work(
         &self,
         work: RuntimeWorkId,
-        message: String,
+        error: AmmAttemptError,
     ) -> Result<(), AmmRuntimeCommandError> {
         let (response, result) = oneshot::channel();
         self.commands
             .send(AmmRuntimeCommand::FailScheduledWork {
                 work,
-                message,
+                error,
                 response,
             })
             .await
@@ -2304,7 +2306,7 @@ enum AmmRuntimeCommand {
     },
     FailScheduledWork {
         work: RuntimeWorkId,
-        message: String,
+        error: AmmAttemptError,
         response: oneshot::Sender<Result<(), AmmRuntimeCommandError>>,
     },
     CancelScheduledWork {
@@ -2351,6 +2353,8 @@ struct AmmScheduledPoolWork {
     evidence: RegistrationEvidenceSet,
     revalidations: BTreeMap<DiscoveryOwnerId, TokenEdgeDiscoveryRequest>,
     class: AmmWorkClass,
+    policy: super::ColdStartPolicy,
+    retries: u32,
     queued: bool,
 }
 
@@ -2537,7 +2541,6 @@ struct AmmRuntimeActor {
     pending_pool_followup: BTreeMap<super::PoolInstanceId, RuntimeWorkId>,
     pending_followup_intents: BTreeMap<super::PoolInstanceId, AmmPendingFollowUpIntent>,
     pending_pool_work: BTreeMap<PoolKey, RuntimeWorkId>,
-    cold_start_retries: BTreeMap<PoolKey, u32>,
     registration_evidence: BTreeMap<super::PoolInstanceId, RegistrationEvidenceSet>,
     registration_revalidation:
         BTreeMap<super::PoolInstanceId, BTreeMap<DiscoveryOwnerId, TokenEdgeDiscoveryRequest>>,
@@ -2808,10 +2811,10 @@ impl AmmRuntimeActor {
             }
             AmmRuntimeCommand::FailScheduledWork {
                 work,
-                message,
+                error,
                 response,
             } => {
-                let _ = response.send(self.fail_scheduled_work(&work, message));
+                let _ = response.send(self.fail_scheduled_work(&work, error));
             }
             AmmRuntimeCommand::CancelScheduledWork { work, response } => {
                 let _ = response.send(self.cancel_scheduled_work(&work));
@@ -4192,6 +4195,7 @@ impl AmmRuntimeActor {
         }
 
         self.next_work_id = next_work_id;
+        self.forget_ended_attempts(&keys);
         let progress = AmmWorkProgress::new(AmmWorkKind::ColdStart, 0, None)
             .expect("zero with an unknown total is valid progress");
         let mut scheduled = Vec::with_capacity(accepted.len());
@@ -4217,6 +4221,8 @@ impl AmmRuntimeActor {
                     ),
                     revalidations: BTreeMap::new(),
                     class,
+                    policy: options.policy(),
+                    retries: 0,
                     queued: true,
                 },
             );
@@ -5600,7 +5606,6 @@ impl AmmRuntimeActor {
         }
         self.scheduled_work.remove(&work);
         self.pending_pool_work.remove(pool.key());
-        self.cold_start_retries.remove(pool.key());
         self.pending_lifecycles.remove(&pool);
         self.active_work.remove(&work);
         self.publish_runtime_events(vec![AmmRuntimeEventKind::WorkCompleted { work }])?;
@@ -5614,11 +5619,12 @@ impl AmmRuntimeActor {
     fn fail_scheduled_work(
         &mut self,
         work: &RuntimeWorkId,
-        message: String,
+        error: AmmAttemptError,
     ) -> Result<(), AmmRuntimeCommandError> {
+        let superseded = error.superseded(self.point.chain_id()).is_some();
         if let Some(scheduled) = self.scheduled_followups.remove(work) {
             let repair = scheduled.kind == AmmWorkKind::Repair;
-            let retry = message.contains("baseline is stale").then(|| {
+            let retry = superseded.then(|| {
                 let intent = match &scheduled.task {
                     AmmFollowUpTask::Refresh { policy, .. } if repair => {
                         AmmPendingFollowUpIntent::Repair(RepairAction::ColdStart {
@@ -5667,7 +5673,7 @@ impl AmmRuntimeActor {
             }
             events.push(AmmRuntimeEventKind::WorkFailed {
                 work: work.clone(),
-                message,
+                message: error.to_string(),
             });
             self.publish_runtime_events(events)?;
             if let Some((pool, intent)) = retry {
@@ -5679,7 +5685,6 @@ impl AmmRuntimeActor {
             return Ok(());
         }
         if let Some(scheduled) = self.scheduled_discovery.remove(work) {
-            let stale_baseline = message.contains("baseline is stale");
             let owner_active = self
                 .engine
                 .ownership()
@@ -5693,7 +5698,7 @@ impl AmmRuntimeActor {
             self.engine.ownership_mut().untrack_work(work);
             self.publish_runtime_events(vec![AmmRuntimeEventKind::WorkFailed {
                 work: work.clone(),
-                message,
+                message: error.to_string(),
             }])?;
             if let Some(pool) = scheduled.revalidate_pool {
                 if owner_active && self.engine.ownership().active_pool(pool.key()) == Some(&pool) {
@@ -5703,7 +5708,7 @@ impl AmmRuntimeActor {
                 } else {
                     self.mark_untrusted();
                 }
-            } else if stale_baseline && owner_active {
+            } else if superseded && owner_active {
                 let _ = self.queue_discovery(
                     scheduled.owner,
                     scheduled.request,
@@ -5712,84 +5717,7 @@ impl AmmRuntimeActor {
             }
             return Ok(());
         }
-        let scheduled = self
-            .scheduled_work
-            .get(work)
-            .cloned()
-            .ok_or_else(|| AmmRuntimeCommandError::StaleWork(work.clone()))?;
-        let pool = scheduled.reservation.instance().clone();
-        let from = self
-            .pending_lifecycles
-            .get(&pool)
-            .copied()
-            .unwrap_or(PoolRuntimeState::Queued);
-        self.next_event_sequence(2)?;
-        self.scheduled_work.remove(work);
-        if scheduled.queued {
-            self.adjust_queue_depth(scheduled.class, -1);
-        }
-        self.engine.cancel_pool_reservation(&scheduled.reservation);
-        self.pending_pool_work.remove(pool.key());
-        self.pending_lifecycles
-            .insert(pool.clone(), PoolRuntimeState::Failed);
-        self.active_work.remove(work);
-        const MAX_TRANSIENT_COLD_START_RETRIES: u32 = 5;
-        let stale_baseline = message.contains("baseline is stale");
-        let transient_rpc = !stale_baseline
-            && super::cold_start::is_transient_rpc_message(&message)
-            && !message.contains("mismatch")
-            && !message.contains("unsupported")
-            && !message.contains("has no runtime code");
-        let should_retry = if stale_baseline {
-            true
-        } else if transient_rpc {
-            let attempts = self
-                .cold_start_retries
-                .entry(pool.key().clone())
-                .or_insert(0);
-            if *attempts < MAX_TRANSIENT_COLD_START_RETRIES {
-                *attempts += 1;
-                true
-            } else {
-                self.cold_start_retries.remove(pool.key());
-                false
-            }
-        } else {
-            self.cold_start_retries.remove(pool.key());
-            false
-        };
-        let retry = should_retry.then(|| {
-            scheduled
-                .supporting_discovery
-                .iter()
-                .find(|owner| self.engine.ownership().active_discovery(owner.key()) == Some(*owner))
-                .cloned()
-                .map(|owner| {
-                    let revalidate = scheduled.revalidations.get(&owner).cloned();
-                    AmmFactoryCandidate {
-                        owner,
-                        registration: scheduled.registration.clone(),
-                        evidence: scheduled.evidence.clone(),
-                        revalidate,
-                    }
-                })
-        });
-        self.publish_runtime_events(vec![
-            AmmRuntimeEventKind::PoolLifecycleTransition {
-                pool: pool.clone(),
-                from,
-                to: PoolRuntimeState::Failed,
-            },
-            AmmRuntimeEventKind::WorkFailed {
-                work: work.clone(),
-                message,
-            },
-        ])?;
-        if let Some(Some(candidate)) = retry {
-            self.retain_factory_candidate(candidate);
-            self.drain_factory_candidates();
-        }
-        Ok(())
+        self.fail_scheduled_pool(work, error)
     }
 
     fn cancel_scheduled_work(
@@ -6140,9 +6068,7 @@ impl AmmRuntimeActor {
                     )
                 });
         }
-        if let Some(reservation) = reservation {
-            self.pending_lifecycles.remove(reservation.instance());
-        }
+        self.forget_ended_attempts(&pool_keys.into_iter().collect());
         Ok(self.publish_commit(
             changes,
             registry_snapshot,

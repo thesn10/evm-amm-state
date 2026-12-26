@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Queued cold starts, discoveries and repairs load at the block that is current
   when a worker starts them, not when they were queued, and a started job runs
   its remaining rounds before new jobs of its class.
+- A new pool whose load was overtaken by the chain is queued again under the
+  same `PoolInstanceId` with a new `RuntimeWorkId` (`WorkSuperseded`), whoever
+  registered it. Provider errors retry five times (`WorkFailed` per attempt).
+  `PoolRuntimeState::Failed` now means loading gave up for good, with the reason
+  in `AmmRuntimeStatusSnapshot::failures`; requesting the key again replaces its
+  old lifecycle entries.
 - Curve events now re-read `external_slots` (not the V3 oracle cells, which follow
   their own logs) and refetch the balance of pools holding the native currency.
   Callers that list the wrapper instead of `0xEeee…` in `coins` must set

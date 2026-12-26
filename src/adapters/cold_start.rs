@@ -999,7 +999,10 @@ pub(crate) enum PreparedColdStartError {
     CodeProofFetch(evm_fork_cache::cold_start::AccountProofRoundFetchError),
     CodeProofMismatch { address: Address },
     CodeProofFailed { address: Address, reason: String },
+    CodeProofUnsupported { address: Address },
+    NoRuntimeCode { address: Address },
     PlannerTranscriptDiverged,
+    ReadsFailed { reason: String },
     NotReady(Box<ColdStartOutcome>),
     Prepared(super::AmmPreparedStateError),
 }
@@ -1040,8 +1043,17 @@ impl std::fmt::Display for PreparedColdStartError {
             Self::CodeProofFailed { address, reason } => {
                 write!(f, "runtime-code proof fetch failed for {address}: {reason}")
             }
+            Self::CodeProofUnsupported { address } => {
+                write!(f, "unsupported account-proof outcome for {address}")
+            }
+            Self::NoRuntimeCode { address } => {
+                write!(f, "pool account {address} has no runtime code")
+            }
             Self::PlannerTranscriptDiverged => {
                 write!(f, "adapter planner diverged while replaying a prior round")
+            }
+            Self::ReadsFailed { reason } => {
+                write!(f, "background storage reads failed: {reason}")
             }
             Self::NotReady(outcome) => {
                 write!(
@@ -1056,6 +1068,21 @@ impl std::fmt::Display for PreparedColdStartError {
 
 #[cfg(feature = "live-runtime")]
 impl std::error::Error for PreparedColdStartError {}
+
+#[cfg(feature = "live-runtime")]
+impl PreparedColdStartError {
+    /// Whether the provider, not the pool, prevented the result.
+    pub(crate) const fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::StorageFetch(_)
+                | Self::DiscoverFetch(_)
+                | Self::CodeProofFetch(_)
+                | Self::CodeProofFailed { .. }
+                | Self::ReadsFailed { .. }
+        )
+    }
+}
 
 #[cfg(feature = "live-runtime")]
 struct WorkerStateView<'a> {
@@ -1406,10 +1433,7 @@ where
     let mut values = Vec::with_capacity(targets.len());
     for ((address, sample), code) in samples.into_iter().zip(codes) {
         if code.is_empty() {
-            return Err(PreparedColdStartError::CodeProofFailed {
-                address,
-                reason: "pool account has no runtime code".to_owned(),
-            });
+            return Err(PreparedColdStartError::NoRuntimeCode { address });
         }
         let actual = keccak256(&code);
         if actual != sample.code_hash {
@@ -1825,6 +1849,16 @@ impl PreparedPoolJob {
         })
     }
 
+    fn first_failed_read(&self) -> Option<String> {
+        self.rounds
+            .iter()
+            .flat_map(|round| round.results.fetched.iter().chain(&round.results.probed))
+            .find_map(|outcome| match &outcome.fetch {
+                SlotFetch::FetchFailed { reason } => Some(reason.clone()),
+                _ => None,
+            })
+    }
+
     /// Execute exactly one provider round and retain all continuation state.
     pub(crate) fn step(&mut self) -> Result<PreparedPoolStep, PreparedColdStartError> {
         if self.rounds.len() >= self.config.max_rounds {
@@ -1942,7 +1976,12 @@ impl PreparedPoolJob {
                 let deferred = match outcome {
                     ColdStartOutcome::Ready(_) => Vec::new(),
                     ColdStartOutcome::ReadyWithDeferred(_, deferred) => deferred,
-                    outcome => return Err(PreparedColdStartError::NotReady(Box::new(outcome))),
+                    outcome => {
+                        return Err(self.first_failed_read().map_or_else(
+                            || PreparedColdStartError::NotReady(Box::new(outcome)),
+                            |reason| PreparedColdStartError::ReadsFailed { reason },
+                        ));
+                    }
                 };
                 let accounts =
                     retain_declared_accounts(self.adapter.as_ref(), &pool, &self.account_patch)?;
@@ -2136,9 +2175,8 @@ fn prepare_code_seeds(
                 return Err(PreparedColdStartError::CodeProofFailed { address, reason });
             }
             other => {
-                return Err(PreparedColdStartError::CodeProofFailed {
+                return Err(PreparedColdStartError::CodeProofUnsupported {
                     address: other.address(),
-                    reason: "unsupported account-proof outcome".to_string(),
                 });
             }
         }

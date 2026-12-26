@@ -14,14 +14,17 @@ use anyhow::Result;
 use chain::{Chain, GENESIS};
 use evm_amm_state::adapters::{
     AdapterRegistry, AmmCanonicalBatch, AmmColdStartOptions, AmmColdStartWorkerConfig, AmmRuntime,
-    AmmRuntimeBaseline, AmmRuntimeConfig, AmmRuntimeEventKind, AmmRuntimeHandle, PoolKey,
-    PoolRegistration, ProtocolMetadata, UniswapV2Adapter, UniswapV2Metadata,
+    AmmRuntimeBaseline, AmmRuntimeConfig, AmmRuntimeEventKind, AmmRuntimeHandle,
+    AmmRuntimeStatusSnapshot, AmmSubscriberDriverConfig, PoolKey, PoolRegistration,
+    PoolRuntimeState, ProtocolMetadata, RuntimeOwnerId, UniswapV2Adapter, UniswapV2Metadata,
     uniswap_v2_pair_code_seed,
 };
-use evm_amm_state::alloy_network::AnyNetwork;
+use evm_amm_state::alloy_network::{AnyNetwork, Ethereum};
 use evm_amm_state::revm::state::{AccountInfo, Bytecode};
 use evm_fork_cache::cache::EvmCache;
-use evm_fork_cache::reactive::ReactiveInputBatch;
+use evm_fork_cache::reactive::{
+    AlloySubscriber, ReactiveInputBatch, SubscriberConfig, SubscriberMode,
+};
 use watched::WatchedAdapter;
 
 const TOKEN0: Address = Address::repeat_byte(0xa0);
@@ -80,6 +83,70 @@ async fn runtime(chain: &Chain, concurrency: usize) -> Result<AmmRuntimeHandle> 
         )
         .await?;
     Ok(runtime)
+}
+
+async fn subscribe(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<()> {
+    runtime
+        .attach_alloy_subscriber(
+            AlloySubscriber::new(
+                chain.provider::<Ethereum>().await?,
+                SubscriberMode::PubSub,
+                SubscriberConfig::default(),
+            ),
+            AmmSubscriberDriverConfig::default(),
+        )
+        .await?;
+    chain.wait_for_subscriber().await;
+    Ok(())
+}
+
+/// Wait until the runtime stands at the head of the chain.
+async fn follow(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<()> {
+    let mut snapshots = runtime.subscribe_snapshots();
+    let head = chain.head().hash;
+    let reached = tokio::time::timeout(
+        Duration::from_secs(5),
+        snapshots.wait_for(|snapshot| snapshot.point().block_hash() == head),
+    )
+    .await;
+    anyhow::ensure!(
+        reached.is_ok(),
+        "runtime stopped at {:?}, {:?}",
+        runtime.latest_snapshot().point(),
+        runtime.latest_status().health()
+    );
+    Ok(())
+}
+
+/// The first status `accepted` agrees with.
+async fn status_where(
+    runtime: &AmmRuntimeHandle,
+    accepted: impl Fn(&AmmRuntimeStatusSnapshot) -> bool,
+) -> Arc<AmmRuntimeStatusSnapshot> {
+    let mut status = runtime.subscribe_status();
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+        status
+            .wait_for(|status| accepted(status))
+            .await
+            .expect("runtime is open")
+            .clone()
+    })
+    .await;
+    found.unwrap_or_else(|_| {
+        panic!(
+            "states {:?}, failures {:?}",
+            states(&runtime.latest_status()),
+            runtime.latest_status().failures().collect::<Vec<_>>()
+        )
+    })
+}
+
+fn states(status: &AmmRuntimeStatusSnapshot) -> Vec<PoolRuntimeState> {
+    status
+        .lifecycles()
+        .pools()
+        .map(|(_, state)| state)
+        .collect()
 }
 
 async fn ingest_empty(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<()> {
@@ -166,6 +233,125 @@ async fn a_started_pool_finishes_before_new_pools_of_its_class() -> Result<()> {
                 .flat_map(|pool| vec![pool.work().clone(); watched::SLOTS.len()])
                 .collect();
             assert_eq!(rounds, expected);
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_overtaken_by_a_block_loads_again_without_a_subscriber() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let pool = v2_pool(&chain, 0x31);
+            let runtime = runtime(&chain, 1).await?;
+            chain.hold("eth_call");
+            runtime
+                .queue_cold_start(vec![pool], AmmColdStartOptions::default())
+                .await?;
+            chain.wait_for_requests("eth_call", 1).await;
+            ingest_empty(&runtime, &chain).await?;
+            chain.release("eth_call");
+
+            let status = status_where(&runtime, |status| {
+                states(status)
+                    .iter()
+                    .all(|state| *state == PoolRuntimeState::Searchable)
+            })
+            .await;
+            assert_eq!(states(&status).len(), 1);
+            assert_eq!(status.failures().count(), 0);
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_whose_block_was_replaced_while_loading_loads_again() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let pool = watched::pool(&chain, watched::WATCHED, 0x31);
+            let address = Address::repeat_byte(0x31);
+            let runtime = runtime(&chain, 1).await?;
+            subscribe(&runtime, &chain).await?;
+            chain.mine(&[watched::change(address, 7)]);
+            follow(&runtime, &chain).await?;
+            chain.hold("eth_getStorageAt");
+            runtime
+                .queue_cold_start(vec![pool], AmmColdStartOptions::default())
+                .await?;
+            chain.wait_for_requests("eth_getStorageAt", 1).await;
+            chain.reorg(GENESIS + 1);
+            chain.mine(&[watched::change(address, 8)]);
+            follow(&runtime, &chain).await?;
+            chain.release("eth_getStorageAt");
+
+            status_where(&runtime, |status| {
+                states(status) == [PoolRuntimeState::Live]
+            })
+            .await;
+            assert_eq!(
+                runtime
+                    .latest_snapshot()
+                    .cache_snapshot()
+                    .storage_value(address, watched::SLOTS[1]),
+                Some(U256::from(8))
+            );
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_errors_are_retried_a_bounded_number_of_times() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let pool = watched::pool(&chain, watched::WATCHED, 0x31);
+            let runtime = runtime(&chain, 1).await?;
+            chain.on_request(|_, method| match method {
+                "eth_getStorageAt" => Err("upstream overloaded".to_owned()),
+                _ => Ok(()),
+            });
+            let mut events = runtime.subscribe_events();
+            let queued = runtime
+                .queue_cold_start(vec![pool.clone()], AmmColdStartOptions::default())
+                .await?;
+
+            let status = status_where(&runtime, |status| {
+                states(status) == [PoolRuntimeState::Failed]
+            })
+            .await;
+            let mut attempts = 0;
+            while let Ok(event) =
+                tokio::time::timeout(Duration::from_millis(50), events.next_event()).await
+            {
+                let event = event.expect("runtime is open");
+                attempts += usize::from(matches!(
+                    event.kind(),
+                    AmmRuntimeEventKind::WorkFailed { .. }
+                ));
+            }
+            assert_eq!(attempts, 6);
+            assert!(
+                status
+                    .failure(&RuntimeOwnerId::Pool(queued[0].pool().clone()))
+                    .is_some_and(|failure| failure.message().contains("upstream overloaded"))
+            );
+
+            chain.on_request(|_, _| Ok(()));
+            runtime
+                .queue_cold_start(vec![pool], AmmColdStartOptions::default())
+                .await?;
+            let status = status_where(&runtime, |status| {
+                states(status) == [PoolRuntimeState::Searchable]
+            })
+            .await;
+            assert_eq!(status.failures().count(), 0);
             runtime.shutdown().await?;
             Ok(())
         })

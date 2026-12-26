@@ -72,7 +72,7 @@ struct Subscription {
     connection: mpsc::UnboundedSender<Value>,
 }
 
-type Hook = Arc<dyn Fn(&Chain, &str) + Send + Sync>;
+type Hook = Arc<dyn Fn(&Chain, &str) -> Result<(), String> + Send + Sync>;
 
 struct State {
     blocks: BTreeMap<u64, Block>,
@@ -227,8 +227,11 @@ impl Chain {
         self.state.lock().unwrap().delay = delay;
     }
 
-    /// Run `hook` with the method of every request just before it is answered.
-    pub fn on_request(&self, hook: impl Fn(&Chain, &str) + Send + Sync + 'static) {
+    /// Run `hook` with the method of every request just before it is answered; its error is the answer.
+    pub fn on_request(
+        &self,
+        hook: impl Fn(&Chain, &str) -> Result<(), String> + Send + Sync + 'static,
+    ) {
         self.state.lock().unwrap().hook = Some(Arc::new(hook));
     }
 
@@ -256,6 +259,13 @@ impl Chain {
         .unwrap_or_else(|_| panic!("{method} was not requested {count} times"));
     }
 
+    /// Wait until new heads are announced to someone.
+    pub async fn wait_for_subscriber(&self) {
+        while self.state.lock().unwrap().subscriptions.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     async fn answer(&self, request: Value, connection: mpsc::UnboundedSender<Value>) {
         let method = request["method"].as_str().unwrap().to_owned();
         let params = request["params"].clone();
@@ -270,14 +280,14 @@ impl Chain {
             .wait_for(|held| !held.contains(&method))
             .await;
         tokio::time::sleep(delay).await;
-        if let Some(hook) = hook {
-            hook(self, &method);
-        }
-        let answer = self
-            .state
-            .lock()
-            .unwrap()
-            .answer(&method, &params, &connection);
+        let answer = hook
+            .map_or(Ok(()), |hook| hook(self, &method))
+            .and_then(|()| {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .answer(&method, &params, &connection)
+            });
         let body = match answer {
             Ok(result) => json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
             Err(message) => {

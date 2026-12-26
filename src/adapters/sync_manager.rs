@@ -848,6 +848,12 @@ impl AmmSyncEngine {
         &self.lifecycles
     }
 
+    /// Drop removed generations of `keys` from the lifecycle map.
+    #[cfg(feature = "live-runtime")]
+    pub(crate) fn forget_removed_pools(&mut self, keys: &BTreeSet<PoolKey>) {
+        self.lifecycles.forget_removed_pools(keys);
+    }
+
     /// Acknowledge continuous canonical delivery for exact pool generations.
     ///
     /// This is the subscriber-to-engine half of the `Searchable -> Live`

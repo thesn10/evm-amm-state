@@ -19,6 +19,7 @@ use super::cold_start::{
     PreparedSnapshotState, ResumableColdStartConfig, bulk_account_fields_proof_fetcher,
     fetch_account_fields_bulk_with_retry, prepare_fast_pool, prepare_verified_code_targets,
 };
+use super::live_runtime::AmmAttemptError;
 use super::{
     AmmPreparedStorage, AmmRuntimeCommandError, AmmRuntimeHandle, AmmStatePoint, AmmWorkClass,
     ColdStartPolicy, DiscoveryOwnerId, PoolDiscovery, PoolInstanceId, PoolRegistration,
@@ -296,6 +297,17 @@ impl AmmColdStartWorkerControl {
             return Ok(());
         }
         self.submit_command(WorkerCommand::ColdStartBatch(jobs))
+    }
+
+    /// Queue one already admitted pool again, even when new jobs would find the queue full.
+    pub(crate) fn resubmit(&self, job: AmmColdStartJob) -> Result<(), AmmColdStartWorkerError> {
+        self.accepted_jobs.fetch_add(1, Ordering::AcqRel);
+        self.commands
+            .send(WorkerCommand::ColdStartBatch(vec![job]))
+            .map_err(|_| {
+                self.accepted_jobs.fetch_sub(1, Ordering::AcqRel);
+                AmmColdStartWorkerError::Closed
+            })
     }
 
     /// Atomically admit one connector-discovery quantum into the shared bound.
@@ -675,8 +687,12 @@ async fn cancel_job(runtime: &AmmRuntimeHandle, work: RuntimeWorkId) {
     let _ = runtime.cancel_scheduled_work(work).await;
 }
 
-async fn fail_job(runtime: &AmmRuntimeHandle, work: RuntimeWorkId, error: impl fmt::Display) {
-    let _ = runtime.fail_scheduled_work(work, error.to_string()).await;
+async fn fail_job(
+    runtime: &AmmRuntimeHandle,
+    work: RuntimeWorkId,
+    error: impl Into<AmmAttemptError>,
+) {
+    let _ = runtime.fail_scheduled_work(work, error.into()).await;
 }
 
 async fn commit_prepared(
@@ -757,7 +773,7 @@ async fn run_discovery_quantum<P>(
         Err(error) => {
             // Missing or malformed results fail this exact work attempt. The
             // actor owns the owner-generation tombstone and late-result fence.
-            fail_job(runtime, job.work, error).await;
+            fail_job(runtime, job.work, AmmAttemptError::Final(error.to_string())).await;
             return;
         }
     };
@@ -836,7 +852,9 @@ async fn run_slot_patch_quantum<P>(
             fail_job(
                 runtime,
                 job.work,
-                "deferred slot verification did not return every requested value",
+                AmmAttemptError::Transient(
+                    "deferred slot verification did not return every requested value".to_owned(),
+                ),
             )
             .await;
             return;
@@ -881,7 +899,7 @@ async fn fetch_balances<P>(
     provider: &P,
     accounts: &[alloy_primitives::Address],
     baseline: AmmStatePoint,
-) -> Result<Vec<(alloy_primitives::Address, alloy_primitives::U256)>, String>
+) -> Result<Vec<(alloy_primitives::Address, alloy_primitives::U256)>, AmmAttemptError>
 where
     P: Provider<AnyNetwork>,
 {
@@ -892,9 +910,11 @@ where
     let block = BlockId::from((baseline.block_hash(), Some(true)));
     let samples = fetch_account_fields_bulk_with_retry(provider, accounts, block)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| AmmAttemptError::Transient(error.to_string()))?;
     if samples.len() != accounts.len() {
-        return Err("balance resync did not return every requested account".to_owned());
+        return Err(AmmAttemptError::Transient(
+            "balance resync did not return every requested account".to_owned(),
+        ));
     }
 
     Ok(samples
@@ -983,7 +1003,9 @@ where
                             fail_job(
                                 &runtime,
                                 job.work,
-                                "prepared fallback has no registered adapter",
+                                AmmAttemptError::Final(
+                                    "prepared fallback has no registered adapter".to_owned(),
+                                ),
                             )
                             .await;
                             return QuantumResult::Finished;
@@ -1117,7 +1139,9 @@ where
             match step {
                 Ok(PreparedPoolStep::Continue { .. }) => {
                     let Some(following_round) = next_round.checked_add(1) else {
-                        fail_job(&runtime, work, "cold-start round counter overflow").await;
+                        let error =
+                            AmmAttemptError::Final("cold-start round counter overflow".to_owned());
+                        fail_job(&runtime, work, error).await;
                         return QuantumResult::Finished;
                     };
                     if let Err(error) = runtime

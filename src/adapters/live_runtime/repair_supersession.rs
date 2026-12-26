@@ -24,7 +24,7 @@ pub(super) fn subscriber_error(
     AmmRuntimeCommandError::Subscriber(error.to_string())
 }
 
-fn superseded_points(
+pub(super) fn superseded_points(
     error: &AmmRuntimeCommandError,
     chain_id: u64,
 ) -> Option<(AmmStatePoint, AmmStatePoint)> {
