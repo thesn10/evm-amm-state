@@ -1956,10 +1956,11 @@ impl AmmRuntimeHandle {
         result.await.map_err(|_| AmmRuntimeCommandError::Closed)?
     }
 
-    pub(crate) async fn mark_scheduled_work_started(
+    /// Start queued work and return the state it has to be loaded against.
+    pub(crate) async fn start_scheduled_work(
         &self,
         work: RuntimeWorkId,
-    ) -> Result<(), AmmRuntimeCommandError> {
+    ) -> Result<Arc<AmmStateSnapshot>, AmmRuntimeCommandError> {
         let (response, result) = oneshot::channel();
         self.commands
             .send(AmmRuntimeCommand::StartScheduledWork { work, response })
@@ -2266,7 +2267,7 @@ enum AmmRuntimeCommand {
     },
     StartScheduledWork {
         work: RuntimeWorkId,
-        response: oneshot::Sender<Result<(), AmmRuntimeCommandError>>,
+        response: oneshot::Sender<Result<Arc<AmmStateSnapshot>, AmmRuntimeCommandError>>,
     },
     ReportScheduledRound {
         work: RuntimeWorkId,
@@ -2756,7 +2757,10 @@ impl AmmRuntimeActor {
                 let _ = response.send(self.queue_cold_start(pools, options));
             }
             AmmRuntimeCommand::StartScheduledWork { work, response } => {
-                let _ = response.send(self.start_scheduled_work(&work));
+                let started = self
+                    .start_scheduled_work(&work)
+                    .map(|()| self.snapshots.borrow().clone());
+                let _ = response.send(started);
             }
             AmmRuntimeCommand::ReportScheduledRound {
                 work,
@@ -4169,17 +4173,12 @@ impl AmmRuntimeActor {
             accepted.push((reservation, registration, adapter, work, options.class()));
         }
 
-        // One snapshot for the batch: each copies the hot overlay, and jobs hold theirs until they run.
-        let cache = self.cache.snapshot();
         let jobs = accepted
             .iter()
             .map(|(reservation, registration, _, work, _)| AmmColdStartJob {
                 work: work.clone(),
                 pool: reservation.instance().clone(),
                 registration: registration.clone(),
-                baseline: self.point,
-                registry: Arc::clone(&self.registry_snapshot),
-                cache: Arc::clone(&cache),
                 policy: options.policy(),
                 class: options.class(),
                 target: AmmColdStartTarget::PendingRegistration,
@@ -4294,7 +4293,6 @@ impl AmmRuntimeActor {
             request: request.clone(),
             prepared,
             discovery: Arc::clone(&watcher.discovery),
-            baseline: self.point,
             class: options.class(),
         };
         if let Err(error) = worker.submit_discovery(job) {
@@ -4589,9 +4587,6 @@ impl AmmRuntimeActor {
                 work: work.clone(),
                 pool: pool.clone(),
                 registration,
-                baseline: self.point,
-                registry: Arc::clone(&self.registry_snapshot),
-                cache: self.cache.snapshot(),
                 policy: *policy,
                 class,
                 target: AmmColdStartTarget::ActiveRefresh,
@@ -4603,13 +4598,8 @@ impl AmmRuntimeActor {
                     .adapter(registration.protocol())
                     .map(|adapter| adapter.state_dependencies(&registration))
                     .unwrap_or_default();
-                let job = AmmSlotPatchJob::new(
-                    work.clone(),
-                    pool.clone(),
-                    self.point,
-                    slots.iter().copied(),
-                    class,
-                );
+                let job =
+                    AmmSlotPatchJob::new(work.clone(), pool.clone(), slots.iter().copied(), class);
                 worker.submit_slot_patch(job.with_balances(dependencies.balances()))
             }
         };
@@ -4710,6 +4700,7 @@ impl AmmRuntimeActor {
             self.next_event_sequence(1)?;
             if let Some(scheduled) = self.scheduled_discovery.get_mut(work) {
                 scheduled.queued = false;
+                scheduled.baseline = self.point;
             }
             self.adjust_queue_depth(scheduled.class, -1);
             let progress = self

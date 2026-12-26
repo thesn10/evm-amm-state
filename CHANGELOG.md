@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Queued cold starts, discoveries and repairs load at the block that is current
+  when a worker starts them, not when they were queued, and a started job runs
+  its remaining rounds before new jobs of its class.
 - Curve events now re-read `external_slots` (not the V3 oracle cells, which follow
   their own logs) and refetch the balance of pools holding the native currency.
   Callers that list the wrapper instead of `0xEeee…` in `coins` must set

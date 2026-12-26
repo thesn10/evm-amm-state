@@ -20,10 +20,9 @@ use super::cold_start::{
     fetch_account_fields_bulk_with_retry, prepare_fast_pool, prepare_verified_code_targets,
 };
 use super::{
-    AdapterRegistrySnapshot, AmmPreparedStorage, AmmRuntimeCommandError, AmmRuntimeHandle,
-    AmmStatePoint, AmmWorkClass, ColdStartPolicy, DiscoveryOwnerId, PoolDiscovery, PoolInstanceId,
-    PoolRegistration, PreparedDiscoveryReads, RuntimeWorkId, TokenEdgeDiscoveryReport,
-    TokenEdgeDiscoveryRequest,
+    AmmPreparedStorage, AmmRuntimeCommandError, AmmRuntimeHandle, AmmStatePoint, AmmWorkClass,
+    ColdStartPolicy, DiscoveryOwnerId, PoolDiscovery, PoolInstanceId, PoolRegistration,
+    PreparedDiscoveryReads, RuntimeWorkId, TokenEdgeDiscoveryReport, TokenEdgeDiscoveryRequest,
 };
 
 /// Maximum number of consecutive quanta granted to the same highest-priority
@@ -368,9 +367,6 @@ pub(crate) struct AmmColdStartJob {
     pub(crate) work: RuntimeWorkId,
     pub(crate) pool: PoolInstanceId,
     pub(crate) registration: PoolRegistration,
-    pub(crate) baseline: AmmStatePoint,
-    pub(crate) registry: Arc<AdapterRegistrySnapshot>,
-    pub(crate) cache: Arc<evm_fork_cache::EvmSnapshot>,
     pub(crate) policy: ColdStartPolicy,
     pub(crate) class: AmmWorkClass,
     pub(crate) target: AmmColdStartTarget,
@@ -380,7 +376,6 @@ pub(crate) struct AmmColdStartJob {
 pub(crate) struct AmmSlotPatchJob {
     pub(crate) work: RuntimeWorkId,
     pub(crate) pool: PoolInstanceId,
-    pub(crate) baseline: AmmStatePoint,
     slots: Vec<(alloy_primitives::Address, alloy_primitives::U256)>,
     balances: Vec<alloy_primitives::Address>,
     pub(crate) class: AmmWorkClass,
@@ -390,7 +385,6 @@ impl AmmSlotPatchJob {
     pub(crate) fn new(
         work: RuntimeWorkId,
         pool: PoolInstanceId,
-        baseline: AmmStatePoint,
         slots: impl IntoIterator<Item = (alloy_primitives::Address, alloy_primitives::U256)>,
         class: AmmWorkClass,
     ) -> Self {
@@ -400,7 +394,6 @@ impl AmmSlotPatchJob {
         Self {
             work,
             pool,
-            baseline,
             slots,
             balances: Vec::new(),
             class,
@@ -414,14 +407,13 @@ impl AmmSlotPatchJob {
     }
 }
 
-/// One exact-generation, exact-baseline connector discovery quantum.
+/// One exact-generation connector discovery quantum.
 pub(crate) struct AmmDiscoveryJob {
     pub(crate) work: RuntimeWorkId,
     pub(crate) owner: DiscoveryOwnerId,
     pub(crate) request: TokenEdgeDiscoveryRequest,
     pub(crate) prepared: PreparedDiscoveryReads,
     pub(crate) discovery: Arc<PoolDiscovery>,
-    pub(crate) baseline: AmmStatePoint,
     pub(crate) class: AmmWorkClass,
 }
 
@@ -517,6 +509,11 @@ impl<T> PriorityQueue<T> {
 
     fn push(&mut self, class: AmmWorkClass, job: T) {
         self.by_class.entry(class).or_default().push_back(job);
+    }
+
+    /// Queue `job` ahead of its class, so started work finishes before new work.
+    fn push_front(&mut self, class: AmmWorkClass, job: T) {
+        self.by_class.entry(class).or_default().push_front(job);
     }
 
     fn pop(&mut self) -> Option<T> {
@@ -720,12 +717,13 @@ async fn run_discovery_quantum<P>(
             cancel_job(runtime, job.work).await;
             return;
         }
-        result = runtime.mark_scheduled_work_started(job.work.clone()) => result,
+        result = runtime.start_scheduled_work(job.work.clone()) => result,
     };
-    if started.is_err() {
+    let Ok(started) = started else {
         cancel_job(runtime, job.work).await;
         return;
-    }
+    };
+    let baseline = started.point();
 
     let provider = Arc::new(provider);
     let fetcher = StorageRoundFetcher::from_provider(
@@ -734,7 +732,7 @@ async fn run_discovery_quantum<P>(
         config.storage_fetch_strategy,
     );
     let request = StorageRoundRequest::new(
-        job.baseline.block_hash(),
+        baseline.block_hash(),
         job.prepared.reads().iter().copied(),
         std::iter::empty::<(alloy_primitives::Address, alloy_primitives::U256)>(),
     );
@@ -799,12 +797,13 @@ async fn run_slot_patch_quantum<P>(
             cancel_job(runtime, job.work).await;
             return;
         }
-        result = runtime.mark_scheduled_work_started(job.work.clone()) => result,
+        result = runtime.start_scheduled_work(job.work.clone()) => result,
     };
-    if started.is_err() {
+    let Ok(started) = started else {
         cancel_job(runtime, job.work).await;
         return;
-    }
+    };
+    let baseline = started.point();
 
     let provider = Arc::new(provider);
     let fetcher = StorageRoundFetcher::from_provider(
@@ -813,7 +812,7 @@ async fn run_slot_patch_quantum<P>(
         config.storage_fetch_strategy,
     );
     let request = StorageRoundRequest::new(
-        job.baseline.block_hash(),
+        baseline.block_hash(),
         job.slots.iter().copied(),
         std::iter::empty::<(alloy_primitives::Address, alloy_primitives::U256)>(),
     );
@@ -852,7 +851,7 @@ async fn run_slot_patch_quantum<P>(
         .iter()
         .map(|value| AmmPreparedStorage::new(value.address(), value.slot(), value.value()))
         .collect();
-    let balances = match fetch_balances(provider.as_ref(), &job.balances, job.baseline).await {
+    let balances = match fetch_balances(provider.as_ref(), &job.balances, baseline).await {
         Ok(balances) => balances,
         Err(error) => {
             fail_job(runtime, job.work, error).await;
@@ -870,7 +869,7 @@ async fn run_slot_patch_quantum<P>(
     // A terminal repair/deferred commit can hand off more exact-owner work.
     admission.release();
     if let Err(error) = runtime
-        .commit_scheduled_slot_patch(work.clone(), job.pool, job.baseline, storage, balances)
+        .commit_scheduled_slot_patch(work.clone(), job.pool, baseline, storage, balances)
         .await
     {
         fail_job(runtime, work, error).await;
@@ -931,14 +930,16 @@ where
                     cancel_job(&runtime, job.work).await;
                     return QuantumResult::Finished;
                 }
-                result = runtime.mark_scheduled_work_started(job.work.clone()) => result,
+                result = runtime.start_scheduled_work(job.work.clone()) => result,
             };
-            if started.is_err() {
+            let Ok(started) = started else {
                 // In particular, do not fetch or publish after external cancellation
                 // made this exact work generation stale.
                 cancel_job(&runtime, job.work).await;
                 return QuantumResult::Finished;
-            }
+            };
+            let baseline = started.point();
+            let registry = started.registry().registry();
 
             let provider = Arc::new(provider);
             let account_fetcher = bulk_account_fields_proof_fetcher(Arc::clone(&provider));
@@ -949,9 +950,9 @@ where
                     return QuantumResult::Finished;
                 }
                 result = prepare_fast_pool(
-                    job.registry.registry(),
+                    registry,
                     job.registration.clone(),
-                    job.baseline,
+                    baseline,
                     provider.as_ref(),
                     Some(&account_fetcher),
                 ) => result,
@@ -976,8 +977,7 @@ where
                     QuantumResult::Finished
                 }
                 Ok(None) => {
-                    let adapter = match job.registry.registry().adapter(job.registration.protocol())
-                    {
+                    let adapter = match registry.adapter(job.registration.protocol()) {
                         Some(adapter) => adapter.clone(),
                         None => {
                             fail_job(
@@ -992,7 +992,7 @@ where
                     let verified_accounts = match prepare_verified_code_targets(
                         adapter.as_ref(),
                         &job.registration,
-                        job.baseline,
+                        baseline,
                         provider.as_ref(),
                     )
                     .await
@@ -1010,11 +1010,11 @@ where
                     );
                     let discover_fetcher =
                         DiscoverRoundFetcher::from_provider(Arc::clone(&provider));
-                    let base = Arc::new(PreparedSnapshotState::new(job.cache));
+                    let base = Arc::new(PreparedSnapshotState::new(started.cache_snapshot()));
                     match PreparedPoolJob::new(
-                        job.registry.registry(),
+                        registry,
                         job.registration,
-                        job.baseline,
+                        baseline,
                         job.policy,
                         base,
                         PreparedPoolFetchers::new(storage_fetcher, Some(account_fetcher))
@@ -1227,7 +1227,7 @@ where
                             }
                             if !externally_cancelled.remove(&id) {
                                 let job = *job;
-                                queued.push(job.class(), job);
+                                queued.push_front(job.class(), job);
                             }
                         }
                         Some(Ok((id, QuantumResult::Finished))) => {
@@ -1361,7 +1361,6 @@ mod tests {
             request,
             prepared,
             discovery,
-            baseline: AmmStatePoint::post_block(1, 1, alloy_primitives::B256::repeat_byte(0x01)),
             class: AmmWorkClass::Focused,
         }
     }
@@ -1379,7 +1378,6 @@ mod tests {
         AmmSlotPatchJob::new(
             work,
             pool,
-            AmmStatePoint::post_block(1, 1, alloy_primitives::B256::repeat_byte(0x01)),
             [(address, alloy_primitives::U256::from(1))],
             AmmWorkClass::Deferred,
         )
@@ -1649,7 +1647,6 @@ mod tests {
         let job = AmmSlotPatchJob::new(
             work,
             owner,
-            AmmStatePoint::post_block(1, 1, alloy_primitives::B256::repeat_byte(0x01)),
             [(address, second), (address, first), (address, second)],
             AmmWorkClass::Deferred,
         );
@@ -1675,9 +1672,9 @@ mod tests {
         queue.push(AmmWorkClass::Bootstrap, "bootstrap-round-zero");
         assert_eq!(queue.pop(), Some("bootstrap-round-zero"));
 
-        // A continuation is appended only after its one-round quantum. Any
+        // A continuation is requeued only after its one-round quantum. Any
         // already accepted higher-priority work therefore dispatches first.
-        queue.push(AmmWorkClass::Bootstrap, "bootstrap-round-one");
+        queue.push_front(AmmWorkClass::Bootstrap, "bootstrap-round-one");
         queue.push(AmmWorkClass::Focused, "focused-round-zero");
         assert_eq!(queue.pop(), Some("focused-round-zero"));
         assert_eq!(queue.pop(), Some("bootstrap-round-one"));

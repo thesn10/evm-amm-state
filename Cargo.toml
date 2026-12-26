@@ -143,6 +143,10 @@ required-features = ["live-runtime", "uniswap-v2"]
 name = "cold_start_worker"
 required-features = ["live-runtime", "uniswap-v2"]
 
+[[test]]
+name = "pool_catch_up"
+required-features = ["live-runtime", "uniswap-v2", "uniswap-v3"]
+
 # Runnable adapters-path demo: register -> cold-start -> WS event subscribe ->
 # reactive apply -> simulate_swap. Env-gated; no-ops if the RPC/WS URL is unset.
 [[example]]
