@@ -12,49 +12,51 @@ where
         block: &BlockRef,
         filters: Vec<Filter>,
     ) -> Result<BTreeMap<u64, RpcLog>, AmmSubscriberDriverError> {
-        let provider = self.subscriber.provider().clone();
-        let stats = &self.stats;
-        // Parallel preparation does not collapse these into one billable call.
-        // No tasks outlive this future; dropping it cancels remaining waiters.
-        let mut reads = stream::iter(filters)
-            .map(|filter| {
-                let provider = provider.clone();
-                async move {
-                    AmmSubscriberDriverCounters::add(&stats.reconciliation_requests, 1);
-                    provider.get_logs(&filter.at_block_hash(block.hash)).await
+        fetch_block_logs(self.subscriber.provider(), &self.stats, block, filters).await
+    }
+}
+
+pub(super) async fn fetch_block_logs<P: Provider<Ethereum> + Clone>(
+    provider: &P,
+    stats: &AmmSubscriberDriverCounters,
+    block: &BlockRef,
+    filters: Vec<Filter>,
+) -> Result<BTreeMap<u64, RpcLog>, AmmSubscriberDriverError> {
+    // Parallel preparation does not collapse these into one billable call.
+    // No tasks outlive this future; dropping it cancels remaining waiters.
+    let mut reads = stream::iter(filters)
+        .map(|filter| {
+            let provider = provider.clone();
+            async move {
+                AmmSubscriberDriverCounters::add(&stats.reconciliation_requests, 1);
+                provider.get_logs(&filter.at_block_hash(block.hash)).await
+            }
+        })
+        .buffered(4);
+    let mut logs = BTreeMap::new();
+    while let Some(result) = reads.next().await {
+        let fetched = result.map_err(|_| {
+            AmmSubscriberDriverError::Provider("canonical log reconciliation RPC failed".to_owned())
+        })?;
+        AmmSubscriberDriverCounters::add(&stats.reconciliation_logs_fetched, fetched.len() as u64);
+        for log in fetched {
+            let key = validated_log_key(&log, block)?;
+            match logs.entry(key) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(log);
                 }
-            })
-            .buffered(4);
-        let mut logs = BTreeMap::new();
-        while let Some(result) = reads.next().await {
-            let fetched = result.map_err(|_| {
-                AmmSubscriberDriverError::Provider(
-                    "canonical log reconciliation RPC failed".to_owned(),
-                )
-            })?;
-            AmmSubscriberDriverCounters::add(
-                &self.stats.reconciliation_logs_fetched,
-                fetched.len() as u64,
-            );
-            for log in fetched {
-                let key = validated_log_key(&log, block)?;
-                match logs.entry(key) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(log);
-                    }
-                    std::collections::btree_map::Entry::Occupied(entry)
-                        if !same_validated_log(entry.get(), &log) =>
-                    {
-                        return Err(AmmSubscriberDriverError::InvalidCanonicalLog(
-                            "conflicting logs share one global log index",
-                        ));
-                    }
-                    std::collections::btree_map::Entry::Occupied(_) => {}
+                std::collections::btree_map::Entry::Occupied(entry)
+                    if !same_validated_log(entry.get(), &log) =>
+                {
+                    return Err(AmmSubscriberDriverError::InvalidCanonicalLog(
+                        "conflicting logs share one global log index",
+                    ));
                 }
+                std::collections::btree_map::Entry::Occupied(_) => {}
             }
         }
-        Ok(logs)
     }
+    Ok(logs)
 }
 
 // Both logs have already been validated against the same header and keyed by

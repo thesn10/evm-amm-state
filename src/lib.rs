@@ -83,6 +83,10 @@ pub(crate) fn execution_gas_used<H>(result: &revm::context::result::ExecutionRes
     result.tx_gas_used()
 }
 
+// The simulated node of the integration tests also serves unit tests.
+#[cfg(all(test, feature = "live-runtime"))]
+extern crate self as evm_amm_state;
+
 // Always compiled — the adapter layer has no heavy deps.
 pub mod adapters;
 

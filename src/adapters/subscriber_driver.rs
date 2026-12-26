@@ -4,6 +4,8 @@
 mod timing;
 
 mod bloom;
+#[cfg_attr(not(test), allow(dead_code))]
+mod catch_up;
 mod event_only;
 mod filters;
 #[cfg(feature = "ingress-timing")]
@@ -11,9 +13,12 @@ pub mod observation;
 mod reconciliation;
 #[cfg(feature = "uniswap-v3")]
 mod staking;
+use catch_up::BeginCatchUp;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use catch_up::{AmmLoadedOwner, AmmSubscriberCatchUp};
 use filters::reconciliation_filters;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -787,6 +792,7 @@ enum SubscriberControlCommand {
         point: AmmStatePoint,
         response: oneshot::Sender<Result<SubscriberTransaction, AmmSubscriberDriverError>>,
     },
+    BeginCatchUp(BeginCatchUp),
     BeginRemove {
         owners: Vec<HandlerId>,
         response: oneshot::Sender<Result<SubscriberTransaction, AmmSubscriberDriverError>>,
@@ -908,6 +914,8 @@ where
             .reconciliation_observation
             .then(observation::Ledger::default),
         highest_observed_block: None,
+        log_stream_floor: 0,
+        catch_ups: VecDeque::new(),
     };
     tokio::spawn(actor.run());
     Ok((
@@ -936,7 +944,7 @@ struct AlloyAmmSubscriberDriver<P> {
     report_stop: bool,
     stop_requested: bool,
     stats: Arc<AmmSubscriberDriverCounters>,
-    canonical_lineage: BTreeMap<u64, alloy_primitives::B256>,
+    canonical_lineage: BTreeMap<u64, BlockRef>,
     canonical_log_source: CanonicalLogSource,
     /// Highest block the subscriber has attested carries no unhealed log loss.
     /// Reset on any reorg, because the watermark describes the branch that was
@@ -955,12 +963,16 @@ struct AlloyAmmSubscriberDriver<P> {
     /// Highest block number observed from any log or header. An observation
     /// strictly above a pending block proves that block's log set is closed.
     highest_observed_block: Option<u64>,
+    /// Lowest block seen on the log subscription since its owners last changed. Blocks up to
+    /// it may have been announced before a new owner's logs were subscribed.
+    log_stream_floor: u64,
+    catch_ups: VecDeque<BeginCatchUp>,
 }
 
 const RETAINED_CANONICAL_LINEAGE: usize = 65;
 
-fn initial_canonical_lineage(point: AmmStatePoint) -> BTreeMap<u64, alloy_primitives::B256> {
-    BTreeMap::from([(point.block_number(), point.block_hash())])
+fn initial_canonical_lineage(point: AmmStatePoint) -> BTreeMap<u64, BlockRef> {
+    BTreeMap::from([(point.block_number(), state_point_block(point))])
 }
 
 fn handle_preconfirmation_result<T>(
@@ -1025,6 +1037,16 @@ where
                 if self.handle_control(command).await? {
                     self.state.send_replace(AmmSubscriberDriverState::Stopped);
                     return Ok(());
+                }
+                continue;
+            }
+            if !self.catch_ups.is_empty() {
+                self.deliver_waiting_blocks().await?;
+                if !self.paused
+                    && !self.stop_requested
+                    && let Some(BeginCatchUp { owners, response }) = self.catch_ups.pop_front()
+                {
+                    let _ = response.send(self.begin_catch_up(owners).await);
                 }
                 continue;
             }
@@ -1105,6 +1127,8 @@ where
                 let result = self.begin_add(plans, point).await;
                 let _ = response.send(result);
             }
+            // The actor may be processing a block right now, so its point is not settled yet.
+            SubscriberControlCommand::BeginCatchUp(begin) => self.catch_ups.push_back(begin),
             SubscriberControlCommand::BeginRemove { owners, response } => {
                 let result = self.begin_remove(owners);
                 let _ = response.send(result);
@@ -1307,6 +1331,9 @@ where
             self.pending = Some(pending);
             return Err(AmmSubscriberDriverError::StaleTransaction);
         }
+        if !matches!(pending, PendingSubscriberTransaction::Remove { .. }) {
+            self.log_stream_floor = u64::MAX;
+        }
         match pending {
             PendingSubscriberTransaction::Add { epochs, .. } => {
                 if !epochs.iter().all(|epoch| {
@@ -1407,7 +1434,24 @@ where
         point: AmmStatePoint,
     ) -> Result<Vec<SubscriberOwnerEpoch>, AmmSubscriberDriverError> {
         let block = state_point_block(point);
-        let mut epochs = Vec::with_capacity(plans.len());
+        let epochs = self.stage(plans.iter(), block)?;
+        if let Err(error) = self
+            .subscriber
+            .reconcile_interest_owners(&epochs, block)
+            .await
+        {
+            self.abort_staged(&epochs);
+            return Err(error.into());
+        }
+        Ok(epochs)
+    }
+
+    fn stage<'a>(
+        &mut self,
+        plans: impl Iterator<Item = &'a AmmSubscriberOwnerPlan>,
+        block: BlockRef,
+    ) -> Result<Vec<SubscriberOwnerEpoch>, AmmSubscriberDriverError> {
+        let mut epochs = Vec::new();
         for plan in plans {
             let epoch = match self.subscriber.stage_interest_owner(
                 plan.owner().clone(),
@@ -1421,14 +1465,6 @@ where
                 }
             };
             epochs.push(epoch);
-        }
-        if let Err(error) = self
-            .subscriber
-            .reconcile_interest_owners(&epochs, block)
-            .await
-        {
-            self.abort_staged(&epochs);
-            return Err(error.into());
         }
         Ok(epochs)
     }
@@ -1683,6 +1719,7 @@ where
     /// this. Feeding it from both is how a block came to be sealed carrying an
     /// empty log set while its logs were still in flight.
     fn note_observed_block(&mut self, number: u64) {
+        self.log_stream_floor = self.log_stream_floor.min(number);
         let advances = self
             .highest_observed_block
             .is_none_or(|current| number > current);
@@ -1727,6 +1764,7 @@ where
                     == 1
             };
         if single_log_interest
+            && number > self.log_stream_floor
             && self
                 .highest_observed_block
                 .is_some_and(|observed| observed > number)
@@ -1853,8 +1891,7 @@ where
         }
         let last = lineage.len().saturating_sub(1);
         for (index, header) in lineage.into_iter().enumerate() {
-            let number = header.inner.number;
-            let hash = header.hash;
+            let block = header_block(&header);
             // Cleared buffers can never retain a precomputed seal decision.
             let sealable = if straight_line && index == last {
                 precomputed
@@ -1881,8 +1918,8 @@ where
                     AmmSubscriberDriverCounters::add(&self.stats.blocks_reconciled, 1);
                 }
             }
-            self.record_canonical_block(number, hash);
-            self.retire_buffered_logs_through(number);
+            self.record_canonical_block(block);
+            self.retire_buffered_logs_through(block.number);
         }
         Ok(())
     }
@@ -1902,12 +1939,7 @@ where
         #[cfg(feature = "ingress-timing")]
         let assembly_released = self.input_clocks.as_ref().map(|_| Instant::now());
         let point = self.runtime.latest_snapshot().point();
-        let block = BlockRef {
-            number: header.inner.number,
-            hash: header.hash,
-            parent_hash: Some(header.inner.parent_hash),
-            timestamp: Some(header.inner.timestamp),
-        };
+        let block = header_block(&header);
         #[cfg_attr(not(feature = "uniswap-v3"), allow(unused_mut))]
         let mut buffered = self
             .buffered_logs
@@ -2008,7 +2040,7 @@ where
             let current = descending
                 .last()
                 .expect("replacement lineage always contains its head");
-            if self.canonical_lineage.get(&current.inner.number) == Some(&current.hash) {
+            if self.retains_block(current.inner.number, current.hash) {
                 descending.pop();
                 break;
             }
@@ -2018,7 +2050,7 @@ where
                     replacement,
                 });
             };
-            if self.canonical_lineage.get(&parent_number) == Some(&current.inner.parent_hash) {
+            if self.retains_block(parent_number, current.inner.parent_hash) {
                 break;
             }
             if parent_number < oldest_retained {
@@ -2052,10 +2084,16 @@ where
         Ok(descending)
     }
 
-    fn record_canonical_block(&mut self, number: u64, hash: alloy_primitives::B256) {
+    fn retains_block(&self, number: u64, hash: alloy_primitives::B256) -> bool {
         self.canonical_lineage
-            .retain(|retained, _| *retained < number);
-        self.canonical_lineage.insert(number, hash);
+            .get(&number)
+            .is_some_and(|block| block.hash == hash)
+    }
+
+    fn record_canonical_block(&mut self, block: BlockRef) {
+        self.canonical_lineage
+            .retain(|retained, _| *retained < block.number);
+        self.canonical_lineage.insert(block.number, block);
         while self.canonical_lineage.len() > RETAINED_CANONICAL_LINEAGE {
             self.canonical_lineage.pop_first();
         }
@@ -2080,12 +2118,7 @@ where
         #[cfg(feature = "ingress-timing")]
         let assembly_released = self.input_clocks.as_ref().map(|_| Instant::now());
         let point = self.runtime.latest_snapshot().point();
-        let block = BlockRef {
-            number: header.inner.number,
-            hash: header.hash,
-            parent_hash: Some(header.inner.parent_hash),
-            timestamp: Some(header.inner.timestamp),
-        };
+        let block = header_block(&header);
         let interests: Vec<_> = self
             .subscriber
             .registered_interests()
@@ -2117,20 +2150,7 @@ where
         };
         let records = logs
             .into_values()
-            .map(|log| {
-                let context = ReactiveContext {
-                    chain_id: Some(point.chain_id()),
-                    source: InputSource::Batch,
-                    chain_status: ChainStatus::Included {
-                        block,
-                        confirmations: 0,
-                    },
-                    block: Some(block),
-                    transaction_index: log.transaction_index,
-                    log_index: log.log_index,
-                };
-                ReactiveInputRecord::new(ReactiveInput::Log(log), context)
-            })
+            .map(|log| fetched_log_record(point.chain_id(), block, log))
             .collect();
         let records: Vec<ReactiveInputRecord<Ethereum>> = records;
         #[cfg(feature = "ingress-timing")]
@@ -2213,6 +2233,34 @@ fn state_point_block(point: AmmStatePoint) -> BlockRef {
     }
 }
 
+fn fetched_log_record(
+    chain_id: u64,
+    block: BlockRef,
+    log: RpcLog,
+) -> ReactiveInputRecord<Ethereum> {
+    let context = ReactiveContext {
+        chain_id: Some(chain_id),
+        source: InputSource::Batch,
+        chain_status: ChainStatus::Included {
+            block,
+            confirmations: 0,
+        },
+        block: Some(block),
+        transaction_index: log.transaction_index,
+        log_index: log.log_index,
+    };
+    ReactiveInputRecord::new(ReactiveInput::Log(log), context)
+}
+
+fn header_block(header: &RpcHeader) -> BlockRef {
+    BlockRef {
+        number: header.inner.number,
+        hash: header.hash,
+        parent_hash: Some(header.inner.parent_hash),
+        timestamp: Some(header.inner.timestamp),
+    }
+}
+
 /// Why a block's log set was treated as closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SealReason {
@@ -2285,6 +2333,7 @@ mod tests {
         );
     }
 
+    mod catch_up;
     mod event_only;
     #[cfg(feature = "ingress-timing")]
     mod observation;
@@ -2317,7 +2366,7 @@ mod tests {
         AlloyAmmSubscriberDriver, AmmPreconfirmationRejectionPolicy, AmmSubscriberControl,
         AmmSubscriberDriverConfig, AmmSubscriberDriverCounters, AmmSubscriberDriverState,
         AmmSubscriberOwnerPlan, BTreeMap, CanonicalLogSource, SubscriberControlCommand,
-        SubscriberTransaction, handle_preconfirmation_result, initial_canonical_lineage,
+        SubscriberTransaction, VecDeque, handle_preconfirmation_result, initial_canonical_lineage,
     };
     use crate::adapters::{
         AdapterRegistry, AmmAdapter, AmmCanonicalBatch, AmmColdStartWorkerConfig,
@@ -2416,6 +2465,8 @@ mod tests {
                     #[cfg(feature = "ingress-timing")]
                     observation: None,
                     highest_observed_block: None,
+                    log_stream_floor: 0,
+                    catch_ups: VecDeque::new(),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3002,6 +3053,8 @@ mod tests {
                     #[cfg(feature = "ingress-timing")]
                     observation: None,
                     highest_observed_block: None,
+                    log_stream_floor: 0,
+                    catch_ups: VecDeque::new(),
                 };
 
                 let attach = runtime.attach_subscriber_control(control);
@@ -3094,6 +3147,8 @@ mod tests {
                     #[cfg(feature = "ingress-timing")]
                     observation: None,
                     highest_observed_block: None,
+                    log_stream_floor: 0,
+                    catch_ups: VecDeque::new(),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3188,6 +3243,8 @@ mod tests {
                     #[cfg(feature = "ingress-timing")]
                     observation: None,
                     highest_observed_block: None,
+                    log_stream_floor: 0,
+                    catch_ups: VecDeque::new(),
                 };
 
                 driver.deliver_through(old_501).await?;
@@ -3310,6 +3367,8 @@ mod tests {
                     #[cfg(feature = "ingress-timing")]
                     observation: None,
                     highest_observed_block: None,
+                    log_stream_floor: 0,
+                    catch_ups: VecDeque::new(),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3939,6 +3998,8 @@ mod tests {
             #[cfg(feature = "ingress-timing")]
             observation: None,
             highest_observed_block: None,
+            log_stream_floor: 0,
+            catch_ups: VecDeque::new(),
         };
         {
             let attach = runtime.attach_subscriber_control(control);

@@ -222,11 +222,11 @@ where
         let reason = seal.ok_or(AmmSubscriberDriverError::EventOnly(
             "incomplete stream cannot be reconciled implicitly",
         ))?;
-        let (number, hash) = (header.inner.number, header.hash);
+        let block = header_block(&header);
         self.seal_from_subscription(header, reason, ingress, decoded)
             .await?;
-        self.record_canonical_block(number, hash);
-        self.retire_buffered_logs_through(number);
+        self.record_canonical_block(block);
+        self.retire_buffered_logs_through(block.number);
         Ok(())
     }
 }
