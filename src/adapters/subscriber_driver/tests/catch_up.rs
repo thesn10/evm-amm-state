@@ -286,3 +286,34 @@ async fn a_log_arriving_while_its_owner_is_staged_belongs_to_the_next_block() ->
         })
         .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_waiting_behind_a_replaced_block_is_delivered() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let source = CanonicalLogSource::Subscription {
+                grace: Duration::from_millis(100),
+            };
+            let (runtime, driver) = attach(&chain, source).await?;
+            let genesis = chain.head();
+            let added = driver
+                .control
+                .begin_catch_up(vec![owner(1, &genesis)])
+                .await?;
+            driver
+                .control
+                .commit(added.transaction, 0, added.point)
+                .await?;
+            chain.mine(&[]);
+            follow(&runtime, &chain).await?;
+            chain.reorg(GENESIS + 1);
+            chain.mine(&[]);
+            chain.mine(&[emit(1)]);
+            follow(&runtime, &chain).await?;
+            assert_eq!(delivered(driver.stats()), 1);
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}

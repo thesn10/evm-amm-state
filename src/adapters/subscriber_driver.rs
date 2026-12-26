@@ -1848,6 +1848,20 @@ where
         self.highest_observed_block = None;
     }
 
+    /// Waiting headers that continue the branch of `header`.
+    fn pending_descendants(&self, header: &RpcHeader) -> Vec<RpcHeader> {
+        let mut parent = header.hash;
+        self.pending_headers
+            .range(header.inner.number.saturating_add(1)..)
+            .take_while(|(_, (child, _))| {
+                let continues = child.inner.parent_hash == parent;
+                parent = child.hash;
+                continues
+            })
+            .map(|(_, (child, _))| child.clone())
+            .collect()
+    }
+
     /// Drop buffered logs for blocks already delivered.
     fn retire_buffered_logs_through(&mut self, number: u64) {
         self.buffered_logs.retain(|(block, _), _| *block > number);
@@ -1902,13 +1916,16 @@ where
                 .deliver_event_only(header, precomputed, source_ingress, decoded_after_ingress)
                 .await;
         }
-        let lineage = self.delivery_lineage(header).await?;
+        let children = self.pending_descendants(&header);
+        let mut lineage = self.delivery_lineage(header).await?;
         // A gap or replacement invalidates the entire assembly proof, including
         // a decision computed before the parent walk. A one-block same-height
         // replacement also belongs here: old successor/coverage watermarks do
         // not attest delivery on its branch.
         if !straight_line {
             self.reset_subscription_assembly();
+            // Nobody announces them again, and only a fetch can replace their dropped logs.
+            lineage.extend(children);
         }
         let last = lineage.len().saturating_sub(1);
         for (index, header) in lineage.into_iter().enumerate() {

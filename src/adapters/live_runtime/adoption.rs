@@ -32,7 +32,7 @@ pub(super) struct AmmAdoptionQueue {
     waiting: VecDeque<AmmLoadedPool>,
     /// Halved after a failure, so that one bad pool cannot hold up the others.
     package_limit: usize,
-    /// The point of the last failure; the next attempt waits for another one.
+    /// The point the last failed attempt began at; the next one waits for another.
     failed_at: Option<AmmStatePoint>,
 }
 
@@ -137,6 +137,7 @@ impl AmmRuntimeActor {
             return;
         }
 
+        let point = self.point;
         let error = match self.adopt(&package).await {
             Ok(()) => {
                 self.adoption.package_limit = self.adoption.package_limit.saturating_mul(2);
@@ -152,7 +153,7 @@ impl AmmRuntimeActor {
             return;
         }
         self.adoption.package_limit = (package.len() / 2).max(1);
-        self.adoption.failed_at = Some(self.point);
+        self.adoption.failed_at = Some(point);
         for pool in package.into_iter().rev() {
             self.adoption.waiting.push_front(pool);
         }

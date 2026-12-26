@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subscriber driver. `AmmSubscriberDriverError::OwnerCatchupRequiresStaging` is gone.
 - A block announced while the log stream of a newly added owner was still being
   subscribed is reconciled instead of sealed from that stream.
+- After a gap or a replaced block, headers already waiting on the new branch are
+  delivered too instead of being dropped until the next announcement.
 - Curve events now re-read `external_slots` (not the V3 oracle cells, which follow
   their own logs) and refetch the balance of pools holding the native currency.
   Callers that list the wrapper instead of `0xEeee…` in `coins` must set

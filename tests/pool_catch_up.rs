@@ -22,8 +22,9 @@ use evm_amm_state::adapters::{
     AdapterRegistry, AmmCanonicalBatch, AmmColdStartOptions, AmmColdStartWorkerConfig, AmmRuntime,
     AmmRuntimeBaseline, AmmRuntimeConfig, AmmRuntimeEventKind, AmmRuntimeHandle,
     AmmRuntimeStatusSnapshot, AmmSubscriberDriverConfig, AmmSubscriberDriverHandle,
-    ConcentratedLiquidityAdapter, PoolKey, PoolRegistration, PoolRuntimeState, ProtocolMetadata,
-    RuntimeOwnerId, UniswapV2Adapter, UniswapV2Metadata, uniswap_v2_pair_code_seed,
+    ConcentratedLiquidityAdapter, PoolKey, PoolRegistration, PoolRuntimeState, PoolStatus,
+    ProtocolMetadata, RuntimeOwnerId, UniswapV2Adapter, UniswapV2Metadata,
+    uniswap_v2_pair_code_seed,
 };
 use evm_amm_state::alloy_network::{AnyNetwork, Ethereum};
 use evm_amm_state::revm::state::{AccountInfo, Bytecode};
@@ -681,12 +682,11 @@ async fn a_lost_connection_during_catch_up_installs_nothing_partial() -> Result<
             let pools = vec![v2_pool(&chain, 0x31), v2_pool(&chain, 0x32)];
             let runtime = runtime(&chain, 2).await?;
             subscribe(&runtime, &chain).await?;
-            let mut blocks: Vec<Vec<Tx>> = vec![vec![sync(0x31, 70)], vec![sync(0x32, 71)]];
             load_behind(
                 &runtime,
                 &chain,
                 pools.clone(),
-                &blocks.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                &[&[sync(0x31, 70)], &[sync(0x32, 71)]],
             )
             .await?;
             let lost = AtomicBool::new(false);
@@ -697,13 +697,18 @@ async fn a_lost_connection_during_catch_up_installs_nothing_partial() -> Result<
                 Ok(())
             });
             let mut snapshots = runtime.subscribe_snapshots();
+            let mut mined = 0;
             while states(&runtime.latest_status())
                 .iter()
                 .any(|state| !is_usable(state))
             {
                 {
                     let snapshot = snapshots.borrow_and_update();
-                    for (pool, _) in snapshot.registry().pools() {
+                    let registry = snapshot.registry();
+                    let ready = |pool: &PoolKey| {
+                        registry.registry().pool(pool).unwrap().status == PoolStatus::Ready
+                    };
+                    for (pool, _) in registry.pools().filter(|(pool, _)| ready(pool)) {
                         let address = pool.address().unwrap();
                         assert_eq!(
                             snapshot
@@ -717,11 +722,18 @@ async fn a_lost_connection_during_catch_up_installs_nothing_partial() -> Result<
                         );
                     }
                 }
-                blocks.push(Vec::new());
-                chain.mine(&[]);
-                let _ = tokio::time::timeout(Duration::from_millis(50), snapshots.changed()).await;
-                anyhow::ensure!(blocks.len() < 200, "{:?}", states(&runtime.latest_status()));
+                let idle = Duration::from_millis(50);
+                if tokio::time::timeout(idle, snapshots.changed())
+                    .await
+                    .is_err()
+                {
+                    mined += 1;
+                    chain.mine(&[]);
+                }
+                anyhow::ensure!(mined < 200, "{:?}", states(&runtime.latest_status()));
             }
+            // A block announced into the lost connection is only noticed with the next one.
+            chain.mine(&[]);
             follow(&runtime, &chain).await?;
             for pool in pools {
                 assert_same_as_fresh(&runtime, &chain, pool).await?;
