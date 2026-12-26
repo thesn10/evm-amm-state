@@ -24,6 +24,8 @@ pub const WATCHED: &str = "watched";
 pub const SHARED: &str = "shared";
 /// Shares the same vault slot, but asks for its slots after every log.
 pub const SHARED_WATCHED: &str = "shared-watched";
+/// Every pool of this kind claims the vault slot for its own id after a log of the vault.
+pub const CONFLICTING: &str = "conflicting";
 pub const VAULT: Address = Address::repeat_byte(0xfa);
 
 fn slots(protocol: &str, address: Address) -> [(Address, U256); 2] {
@@ -70,7 +72,10 @@ impl AmmAdapter for WatchedAdapter {
     }
 
     fn event_sources(&self, pool: &PoolRegistration) -> Vec<EventSource> {
-        let address = pool.key.address().expect("address keyed");
+        let address = match self.0 {
+            CONFLICTING => VAULT,
+            _ => pool.key.address().expect("address keyed"),
+        };
         vec![EventSource::direct(address, vec![CHANGED])]
     }
 
@@ -113,6 +118,11 @@ impl AmmAdapter for WatchedAdapter {
             let updates = slots(self.0, log.address)
                 .map(|(holder, slot)| StateUpdate::slot(holder, slot, value));
             return AdapterEventResult::event(event(UpdateQuality::Exact).with_updates(updates));
+        }
+        if self.0 == CONFLICTING {
+            let id = pool.key.address().expect("address keyed")[0];
+            let update = StateUpdate::slot(VAULT, SLOTS[1], U256::from(id));
+            return AdapterEventResult::event(event(UpdateQuality::Exact).with_updates([update]));
         }
         let repair = if self.0 == RELOADED {
             RepairAction::ColdStart {

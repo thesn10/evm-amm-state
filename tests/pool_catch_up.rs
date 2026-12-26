@@ -3,6 +3,8 @@
 
 #[path = "pool_catch_up/chain.rs"]
 mod chain;
+#[path = "pool_catch_up/recovery.rs"]
+mod recovery;
 #[path = "pool_catch_up/repairs.rs"]
 mod repairs;
 #[path = "pool_catch_up/v3.rs"]
@@ -79,6 +81,7 @@ async fn runtime(chain: &Chain, concurrency: usize) -> Result<AmmRuntimeHandle> 
     registry.register_adapter(Arc::new(WatchedAdapter(watched::RELOADED)))?;
     registry.register_adapter(Arc::new(WatchedAdapter(watched::SHARED)))?;
     registry.register_adapter(Arc::new(WatchedAdapter(watched::SHARED_WATCHED)))?;
+    registry.register_adapter(Arc::new(WatchedAdapter(watched::CONFLICTING)))?;
     registry.register_adapter(Arc::new(ConcentratedLiquidityAdapter::default()))?;
     let runtime = AmmRuntime::spawn(
         cache,
