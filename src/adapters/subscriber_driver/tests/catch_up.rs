@@ -317,3 +317,48 @@ async fn a_child_waiting_behind_a_replaced_block_is_delivered() -> Result<()> {
         })
         .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_read_drops_logs_no_owner_waits_for() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let (runtime, driver) = attach(&chain, CanonicalLogSource::Reconcile).await?;
+            let genesis = chain.head();
+            let other = B256::repeat_byte(0xc6);
+            let foreign = Tx::Raw {
+                writes: Vec::new(),
+                logs: vec![PrimitiveLog {
+                    address: Address::repeat_byte(1),
+                    data: LogData::new_unchecked(vec![other], Bytes::new()),
+                }],
+            };
+            chain.mine(&[foreign, emit(1)]);
+            follow(&runtime, &chain).await?;
+
+            // The second owner's event joins the request for the first one's emitter
+            let second = AmmLoadedOwner::new(
+                AmmSubscriberOwnerPlan::new(
+                    owner_id(2),
+                    vec![ReactiveInterest::Logs(LogInterest {
+                        provider_filter: Filter::new()
+                            .address(Address::repeat_byte(2))
+                            .event_signature(other),
+                        local_matcher: None,
+                        route_key: None,
+                    })],
+                ),
+                AmmStatePoint::post_block(1, genesis.inner.number, genesis.hash),
+            );
+            let catch_up = driver
+                .control
+                .begin_catch_up(vec![owner(1, &genesis), second])
+                .await?;
+
+            assert_eq!(missed(&catch_up), [(501, vec!["owner-1".to_owned()])]);
+            driver.control.abort(catch_up.transaction).await?;
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}

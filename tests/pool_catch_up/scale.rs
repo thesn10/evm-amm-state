@@ -1,6 +1,7 @@
 //! Many pools behind one contract, told apart only by an indexed id, as Uniswap V4 pools are.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloy_primitives::{Address, B256, Log, LogData, U256, keccak256};
 use evm_amm_state::adapters::{
@@ -11,6 +12,7 @@ use evm_amm_state::adapters::{
     UnsupportedReason, UpdateQuality,
 };
 
+use evm_amm_state::adapters::CanonicalLogSource;
 use serde_json::Value;
 
 use super::*;
@@ -20,6 +22,9 @@ const CHANGED: B256 = B256::repeat_byte(0xc5);
 const MANAGER: Address = Address::repeat_byte(0xfb);
 
 pub struct IndexedAdapter;
+
+/// Logs handed to a pool that names another id or another event.
+static FOREIGN_DECODED: AtomicUsize = AtomicUsize::new(0);
 
 fn id_of(pool: &PoolRegistration) -> B256 {
     match &pool.key {
@@ -73,6 +78,9 @@ impl AmmAdapter for IndexedAdapter {
         log: &Log,
         _view: &dyn StateView,
     ) -> AdapterEventResult {
+        if log.topics() != [CHANGED, id_of(pool)] {
+            FOREIGN_DECODED.fetch_add(1, Ordering::Relaxed);
+        }
         let update = StateUpdate::slot(
             MANAGER,
             id_of(pool).into(),
@@ -117,6 +125,46 @@ impl AdapterColdStartPlanner for Planner {
         report.status = PoolStatus::Ready;
         report.verified_slots = vec![(MANAGER, self.slot)];
         ColdStartOutcome::Ready(report)
+    }
+}
+
+/// A driver that reads logs by block and subscribes headers only.
+async fn subscribe_heads(
+    runtime: &AmmRuntimeHandle,
+    chain: &Chain,
+) -> Result<AmmSubscriberDriverHandle> {
+    let config = AmmSubscriberDriverConfig::default()
+        .with_canonical_log_source(CanonicalLogSource::Reconcile);
+    let driver = runtime
+        .attach_alloy_subscriber(
+            AlloySubscriber::new(
+                chain.provider::<Ethereum>().await?,
+                SubscriberMode::PubSub,
+                SubscriberConfig::default(),
+            ),
+            config,
+        )
+        .await?;
+    chain.wait_for_subscriber().await;
+    Ok(driver)
+}
+
+fn log_subscriptions(chain: &Chain) -> usize {
+    let subscriptions = chain.requests("eth_subscribe");
+    subscriptions
+        .iter()
+        .filter(|request| request[0] == "logs")
+        .count()
+}
+
+/// An event of the shared contract that no pool here waits for.
+fn foreign(event: B256, pool: u64) -> Log {
+    Log {
+        address: MANAGER,
+        data: LogData::new_unchecked(
+            vec![event, id_of(&indexed_pool(pool))],
+            U256::from(7).to_be_bytes_vec().into(),
+        ),
     }
 }
 
@@ -173,14 +221,13 @@ async fn mine_until(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "red: one eth_getLogs per pool of a shared contract and block"]
 async fn pools_of_one_contract_share_the_log_request_of_a_block() -> Result<()> {
     const POOLS: u64 = 40;
     tokio::task::LocalSet::new()
         .run_until(async {
             let chain = Chain::new();
             let runtime = runtime(&chain, 8).await?;
-            subscribe(&runtime, &chain).await?;
+            subscribe_heads(&runtime, &chain).await?;
             queue(&runtime, 0..POOLS).await?;
             usable(&runtime, POOLS as usize).await;
 
@@ -197,7 +244,6 @@ async fn pools_of_one_contract_share_the_log_request_of_a_block() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "red: merged filters exceed the 1000 topics a node accepts in a range request"]
 async fn pools_join_beyond_the_topic_limit_of_the_node() -> Result<()> {
     const LIMIT: u64 = 1_000;
     const POOLS: u64 = LIMIT + 4;
@@ -205,7 +251,7 @@ async fn pools_join_beyond_the_topic_limit_of_the_node() -> Result<()> {
         .run_until(async {
             let chain = Chain::new();
             let runtime = runtime(&chain, 8).await?;
-            subscribe(&runtime, &chain).await?;
+            subscribe_heads(&runtime, &chain).await?;
             // The trade gives the log stream the block it is caught up from later.
             queue(&runtime, 0..1).await?;
             usable(&runtime, 1).await;
@@ -272,6 +318,69 @@ async fn a_pool_the_node_rejects_fails_and_lets_the_others_join() -> Result<()> 
             runtime.shutdown().await?;
 
             assert_eq!((joined, failed), (4, 1));
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heads_alone_are_subscribed_through_adoption_and_restart() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let runtime = runtime(&chain, 8).await?;
+            let driver = subscribe_heads(&runtime, &chain).await?;
+            queue(&runtime, 0..3).await?;
+            usable(&runtime, 3).await;
+
+            driver.shutdown().await?;
+            let driver = subscribe_heads(&runtime, &chain).await?;
+            chain.mine(&[trade(0)]);
+            follow(&runtime, &chain).await?;
+            queue(&runtime, 3..4).await?;
+            usable(&runtime, 4).await;
+
+            assert!(driver.stats().reconciliation_logs_fetched() > 0);
+            assert_eq!(log_subscriptions(&chain), 0);
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_of_unknown_ids_and_events_reach_no_pool() -> Result<()> {
+    const STRANGER: u64 = 99;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let runtime = runtime(&chain, 8).await?;
+            let driver = subscribe_heads(&runtime, &chain).await?;
+            queue(&runtime, 0..2).await?;
+            usable(&runtime, 2).await;
+            // Its event joins the merged read of every emitter
+            runtime
+                .queue_cold_start(vec![v2_pool(&chain, 0x31)], AmmColdStartOptions::default())
+                .await?;
+            usable(&runtime, 3).await;
+            let fetched = driver.stats().reconciliation_logs_fetched();
+
+            let others = Tx::Raw {
+                writes: Vec::new(),
+                logs: vec![
+                    foreign(CHANGED, STRANGER),
+                    foreign(keccak256("Sync(uint112,uint112)"), 0),
+                ],
+            };
+            // The pool that joins next is caught up over this block too
+            chain.mine(&[others, trade(1)]);
+            follow(&runtime, &chain).await?;
+            queue(&runtime, 2..3).await?;
+            usable(&runtime, 4).await;
+
+            assert!(driver.stats().reconciliation_logs_fetched() >= fetched + 3);
+            assert_eq!(FOREIGN_DECODED.load(Ordering::Relaxed), 0);
+            runtime.shutdown().await?;
             Ok(())
         })
         .await

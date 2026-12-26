@@ -43,6 +43,9 @@ pub(super) async fn fetch_block_logs<P: Provider<Ethereum> + Clone>(
             let provider = provider.clone();
             async move {
                 AmmSubscriberDriverCounters::add(&stats.reconciliation_requests, 1);
+                let whole_block =
+                    filter.address.is_empty() && filter.topics.iter().all(|topic| topic.is_empty());
+                AmmSubscriberDriverCounters::add(&stats.whole_block_requests, whole_block.into());
                 let filter = filter.at_block_hash(block.hash);
                 within(
                     limit,

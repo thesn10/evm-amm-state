@@ -239,8 +239,7 @@ where
                         _ => None,
                     })
                     .collect();
-                let filters = reconciliation_filters(&interests, self.max_addresses_per_get_logs);
-                (*block, filters)
+                (*block, self.block_filters(&interests))
             })
             .collect::<Vec<_>>();
         let limit = self.read_limit();
@@ -261,7 +260,9 @@ where
             .await?;
 
         let mut deliveries = Vec::new();
-        for (block, logs) in blocks {
+        for (block, mut logs) in blocks {
+            // Merged reads are wider than the interests
+            logs.retain(|_, log| behind(&block).any(|owner| owner.expects(log)));
             #[cfg(feature = "uniswap-v3")]
             let logs = {
                 let mut logs = logs;

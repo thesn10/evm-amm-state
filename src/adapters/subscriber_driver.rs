@@ -15,7 +15,6 @@ mod silence;
 mod staking;
 pub(crate) use catch_up::AmmLoadedOwner;
 use catch_up::{DeliveryHold, PauseRequest};
-use filters::reconciliation_filters;
 use silence::AmmHeadWatch;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -94,9 +93,10 @@ pub enum CanonicalLogSource {
         /// How long to wait for closure proof before reconciling the block.
         grace: Duration,
     },
-    /// Re-fetch every canonical block's logs with a hash-pinned `eth_getLogs`.
+    /// Read every canonical block's logs with a hash-pinned `eth_getLogs`.
     ///
-    /// The historical behaviour, retained as a one-line opt-out.
+    /// Without preconfirmations only block headers are subscribed: the driver holds the
+    /// log filters, reads all emitters of a block at once and matches the logs itself.
     Reconcile,
 }
 
@@ -134,7 +134,7 @@ impl Default for AmmSubscriberDriverConfig {
     fn default() -> Self {
         Self {
             control_capacity: 32,
-            max_addresses_per_get_logs: 256,
+            max_addresses_per_get_logs: 2_000,
             preconfirmation_rejection_policy: AmmPreconfirmationRejectionPolicy::FailDriver,
             canonical_log_source: CanonicalLogSource::default(),
             block_time: Duration::from_secs(12),
@@ -419,6 +419,7 @@ pub struct AmmSubscriberDriverStats {
     canonical_headers_ingested: u64,
     canonical_blocks_delivered: u64,
     reconciliation_requests: u64,
+    whole_block_requests: u64,
     reconciliation_logs_fetched: u64,
     subscription_logs_discarded: u64,
     subscription_logs_applied: u64,
@@ -465,6 +466,11 @@ impl AmmSubscriberDriverStats {
     /// chunks — not with pool activity.
     pub const fn reconciliation_requests(self) -> u64 {
         self.reconciliation_requests
+    }
+
+    /// Log reads that named neither an emitter nor a topic, because an interest does not.
+    pub const fn whole_block_requests(self) -> u64 {
+        self.whole_block_requests
     }
 
     /// Logs returned by those reconciliation requests.
@@ -545,6 +551,7 @@ struct AmmSubscriberDriverCounters {
     canonical_headers_ingested: AtomicU64,
     canonical_blocks_delivered: AtomicU64,
     reconciliation_requests: AtomicU64,
+    whole_block_requests: AtomicU64,
     reconciliation_logs_fetched: AtomicU64,
     subscription_logs_discarded: AtomicU64,
     subscription_logs_applied: AtomicU64,
@@ -571,6 +578,7 @@ impl AmmSubscriberDriverCounters {
             canonical_headers_ingested: load(&self.canonical_headers_ingested),
             canonical_blocks_delivered: load(&self.canonical_blocks_delivered),
             reconciliation_requests: load(&self.reconciliation_requests),
+            whole_block_requests: load(&self.whole_block_requests),
             reconciliation_logs_fetched: load(&self.reconciliation_logs_fetched),
             subscription_logs_discarded: load(&self.subscription_logs_discarded),
             subscription_logs_applied: load(&self.subscription_logs_applied),
@@ -967,6 +975,7 @@ where
         paused: true,
         interest_revision: 0,
         owners: HashMap::new(),
+        held_logs: HashMap::new(),
         pending: None,
         next_transaction: 0,
         max_addresses_per_get_logs: config.max_addresses_per_get_logs,
@@ -1012,6 +1021,8 @@ struct AlloyAmmSubscriberDriver<P> {
     paused: bool,
     interest_revision: u64,
     owners: HashMap<HandlerId, SubscriberOwnerEpoch>,
+    /// Log interests the subscriber is not told about, by owner; `None` holds the base ones.
+    held_logs: HashMap<Option<SubscriberOwnerEpoch>, Vec<ReactiveInterest<Ethereum>>>,
     pending: Option<PendingSubscriberTransaction>,
     next_transaction: u64,
     max_addresses_per_get_logs: usize,
@@ -1074,11 +1085,10 @@ where
 {
     /// Run until stopped or failed, and hand delivery back before saying so.
     async fn run(mut self, own: AmmSubscriberLink) {
-        let result = match self
-            .subscriber
-            .register_interests(&self.initial_interests)
-            .await
-        {
+        let (told, held) = self.split_interests(&self.initial_interests);
+        self.held_logs.insert(None, held);
+
+        let result = match self.subscriber.register_interests(&told).await {
             Ok(()) => self.run_inner().await,
             Err(error) => Err(error.into()),
         };
@@ -1358,9 +1368,10 @@ where
             .ok_or(AmmSubscriberDriverError::OwnerState)?;
         self.pause();
         let block = state_point_block(point);
+        let (told, held) = self.split_interests(plan.interests());
         let replacement = match self.subscriber.stage_interest_owner_replacement(
             plan.owner().clone(),
-            plan.interests(),
+            &told,
             SubscriberOwnerStart::PostBlock(block),
         ) {
             Ok(epoch) => epoch,
@@ -1369,12 +1380,13 @@ where
                 return Err(error.into());
             }
         };
+        self.held_logs.insert(Some(replacement.clone()), held);
         if let Err(error) = self
             .subscriber
             .reconcile_interest_owners(std::slice::from_ref(&replacement), block)
             .await
         {
-            let _ = self.subscriber.abort_interest_owner(&replacement);
+            self.abort_staged(std::slice::from_ref(&replacement));
             self.resume(self.runtime.latest_snapshot().point());
             return Err(error.into());
         }
@@ -1438,6 +1450,7 @@ where
                     self.subscriber
                         .finalize_interest_owner_removal(&epoch)
                         .ok_or(AmmSubscriberDriverError::OwnerState)?;
+                    self.held_logs.remove(&Some(epoch.clone()));
                     self.owners.remove(epoch.owner());
                 }
             }
@@ -1457,6 +1470,7 @@ where
                     });
                     return Err(AmmSubscriberDriverError::OwnerState);
                 }
+                self.held_logs.remove(&Some(active));
                 self.owners.insert(replacement.owner().clone(), replacement);
             }
         }
@@ -1489,7 +1503,7 @@ where
                 }
             }
             PendingSubscriberTransaction::Replace { replacement, .. } => {
-                let _ = self.subscriber.abort_interest_owner(&replacement);
+                self.abort_staged(std::slice::from_ref(&replacement));
             }
         }
         self.resume(self.runtime.latest_snapshot().point());
@@ -1521,9 +1535,10 @@ where
     ) -> Result<Vec<SubscriberOwnerEpoch>, AmmSubscriberDriverError> {
         let mut epochs = Vec::new();
         for plan in plans {
+            let (told, held) = self.split_interests(plan.interests());
             let epoch = match self.subscriber.stage_interest_owner(
                 plan.owner().clone(),
-                plan.interests(),
+                &told,
                 start.clone(),
             ) {
                 Ok(epoch) => epoch,
@@ -1532,6 +1547,7 @@ where
                     return Err(error.into());
                 }
             };
+            self.held_logs.insert(Some(epoch.clone()), held);
             epochs.push(epoch);
         }
         Ok(epochs)
@@ -1540,6 +1556,7 @@ where
     fn abort_staged(&mut self, epochs: &[SubscriberOwnerEpoch]) {
         for epoch in epochs {
             let _ = self.subscriber.abort_interest_owner(epoch);
+            self.held_logs.remove(&Some(epoch.clone()));
         }
     }
 
@@ -2228,27 +2245,31 @@ where
         let point = self.runtime.latest_snapshot().point();
         let block = header_block(&header);
         let interests: Vec<_> = self
-            .subscriber
-            .registered_interests()
-            .iter()
-            .filter_map(|interest| match interest {
-                ReactiveInterest::Logs(logs) => Some(logs.provider_filter.clone()),
-                ReactiveInterest::Blocks(_) | ReactiveInterest::PendingTransactions(_) => None,
-            })
+            .log_interests()
+            .map(|logs| logs.provider_filter.clone())
             .collect();
-        let filters = reconciliation_filters(&interests, self.max_addresses_per_get_logs);
+        let filters = self.block_filters(&interests);
         // The driver does not drain subscriber input while this existing read
         // awaits. Its observation ledger is therefore frozen at fetch start.
         let fetched = self.fetch_reconciliation_logs(&block, filters).await;
         #[cfg(feature = "ingress-timing")]
         if let Some(observation) = self.observation.as_ref() {
+            let registered: Vec<_> = self
+                .log_interests()
+                .cloned()
+                .map(ReactiveInterest::Logs)
+                .collect();
             self.stats.observation.record(observation.compare(
                 &block,
-                self.subscriber.registered_interests(),
+                &registered,
                 fetched.as_ref().ok(),
             ));
         }
-        let logs = fetched?;
+        let mut logs = fetched?;
+        // Merged reads are wider than the interests
+        if self.holds_log_filters() {
+            logs.retain(|_, log| self.log_interests().any(|interest| interest.matches(log)));
+        }
         #[cfg(feature = "uniswap-v3")]
         let logs = {
             let mut logs = logs;
@@ -2556,6 +2577,7 @@ mod tests {
                     paused: true,
                     interest_revision: 0,
                     owners: HashMap::new(),
+                    held_logs: HashMap::new(),
                     pending: None,
                     next_transaction: 0,
                     max_addresses_per_get_logs: 256,
@@ -3149,6 +3171,7 @@ mod tests {
                     paused: true,
                     interest_revision: 0,
                     owners: HashMap::new(),
+                    held_logs: HashMap::new(),
                     pending: None,
                     next_transaction: 0,
                     max_addresses_per_get_logs: 256,
@@ -3248,6 +3271,7 @@ mod tests {
                     paused: true,
                     interest_revision: 0,
                     owners: HashMap::new(),
+                    held_logs: HashMap::new(),
                     pending: None,
                     next_transaction: 0,
                     max_addresses_per_get_logs: 256,
@@ -3349,6 +3373,7 @@ mod tests {
                     paused: false,
                     interest_revision: 0,
                     owners: HashMap::new(),
+                    held_logs: HashMap::new(),
                     pending: None,
                     next_transaction: 0,
                     max_addresses_per_get_logs: 256,
@@ -3478,6 +3503,7 @@ mod tests {
                     paused: true,
                     interest_revision: 0,
                     owners: HashMap::new(),
+                    held_logs: HashMap::new(),
                     pending: None,
                     next_transaction: 0,
                     max_addresses_per_get_logs: 256,
@@ -4114,6 +4140,7 @@ mod tests {
             paused: true,
             interest_revision: 0,
             owners: HashMap::new(),
+            held_logs: HashMap::new(),
             pending: None,
             next_transaction: 0,
             max_addresses_per_get_logs: 256,

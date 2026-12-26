@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- With `CanonicalLogSource::Reconcile` and no preconfirmations the subscriber
+  driver subscribes block headers only and reads each block with one
+  `eth_getLogs` for all emitters and the union of their first topics, matching
+  the logs against the pools' interests itself. Interests without an emitter or
+  without a first topic are read apart;
+  `AmmSubscriberDriverStats::whole_block_requests` counts reads that name
+  neither. `max_addresses_per_get_logs` defaults to 2,000 (was 256).
 - A subscriber driver that fails or stops no longer leaves the runtime
   `Untrusted`: the runtime detaches it, keeps the last complete block and accepts
   a new driver, which continues after that block. A jump the driver cannot walk
