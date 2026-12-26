@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loaded at (`PoolRuntimeState::CatchingUp`) and joins at the current block with
   the logs it missed, together with every other waiting pool in one delivery
   pause. A moving chain no longer discards finished loads.
+- A block no longer voids a running repair or deferred read unless the pool itself
+  changed in it. An overtaken repair is read again while delivery is paused at one
+  block, shared by all waiting repairs and bounded by
+  `SubscriberConfig::canonical_head_request_timeout`. Repairs that fail on a
+  provider error are tried again at the next block.
+- Add `AmmSubscriberDriverStats::{delivery_pauses, delivery_paused,
+  longest_delivery_pause}`.
 - A `ColdStart` repair is no longer replaced by a partial one, and deferred reads
   survive a repair of the same pool.
 - A log arriving for an owner while it is being staged no longer stops the

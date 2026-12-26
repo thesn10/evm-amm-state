@@ -13,7 +13,7 @@ mod reconciliation;
 #[cfg(feature = "uniswap-v3")]
 mod staking;
 pub(crate) use catch_up::AmmLoadedOwner;
-use catch_up::BeginCatchUp;
+use catch_up::{DeliveryHold, PauseRequest};
 use filters::reconciliation_filters;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -400,6 +400,9 @@ pub struct AmmSubscriberDriverStats {
     blocks_sealed_by_bloom_absence: u64,
     blocks_reconciled: u64,
     lineage_parent_requests: u64,
+    delivery_pauses: u64,
+    delivery_paused: Duration,
+    longest_delivery_pause: Duration,
     #[cfg(feature = "ingress-timing")]
     reconciliation_observation: Option<observation::ReconciliationObservationStats>,
 }
@@ -488,6 +491,22 @@ impl AmmSubscriberDriverStats {
     pub const fn lineage_parent_requests(self) -> u64 {
         self.lineage_parent_requests
     }
+
+    /// Finished delivery pauses: while pools join, leave or are read again at a
+    /// fixed block, new canonical blocks wait.
+    pub const fn delivery_pauses(self) -> u64 {
+        self.delivery_pauses
+    }
+
+    /// Total time spent in those pauses.
+    pub const fn delivery_paused(self) -> Duration {
+        self.delivery_paused
+    }
+
+    /// Longest single delivery pause.
+    pub const fn longest_delivery_pause(self) -> Duration {
+        self.longest_delivery_pause
+    }
 }
 
 /// Interior-mutable counters behind [`AmmSubscriberDriverStats`].
@@ -507,6 +526,9 @@ struct AmmSubscriberDriverCounters {
     blocks_sealed_by_bloom_absence: AtomicU64,
     blocks_reconciled: AtomicU64,
     lineage_parent_requests: AtomicU64,
+    delivery_pauses: AtomicU64,
+    delivery_paused_micros: AtomicU64,
+    longest_delivery_pause_micros: AtomicU64,
     #[cfg(feature = "ingress-timing")]
     observation: observation::Counters,
 }
@@ -530,6 +552,11 @@ impl AmmSubscriberDriverCounters {
             blocks_sealed_by_bloom_absence: load(&self.blocks_sealed_by_bloom_absence),
             blocks_reconciled: load(&self.blocks_reconciled),
             lineage_parent_requests: load(&self.lineage_parent_requests),
+            delivery_pauses: load(&self.delivery_pauses),
+            delivery_paused: Duration::from_micros(load(&self.delivery_paused_micros)),
+            longest_delivery_pause: Duration::from_micros(load(
+                &self.longest_delivery_pause_micros,
+            )),
             #[cfg(feature = "ingress-timing")]
             reconciliation_observation: self.observation.snapshot(),
         }
@@ -784,7 +811,10 @@ enum SubscriberControlCommand {
         point: AmmStatePoint,
         response: oneshot::Sender<Result<SubscriberTransaction, AmmSubscriberDriverError>>,
     },
-    BeginCatchUp(BeginCatchUp),
+    Pause(PauseRequest),
+    Release {
+        response: oneshot::Sender<Result<(), AmmSubscriberDriverError>>,
+    },
     BeginRemove {
         owners: Vec<HandlerId>,
         response: oneshot::Sender<Result<SubscriberTransaction, AmmSubscriberDriverError>>,
@@ -907,7 +937,8 @@ where
             .then(observation::Ledger::default),
         highest_observed_block: None,
         log_stream_floor: 0,
-        catch_ups: VecDeque::new(),
+        pause_requests: VecDeque::new(),
+        hold: DeliveryHold::default(),
     };
     tokio::spawn(actor.run());
     Ok((
@@ -958,7 +989,8 @@ struct AlloyAmmSubscriberDriver<P> {
     /// Lowest block seen on the log subscription since its owners last changed. Blocks up to
     /// it may have been announced before a new owner's logs were subscribed.
     log_stream_floor: u64,
-    catch_ups: VecDeque<BeginCatchUp>,
+    pause_requests: VecDeque<PauseRequest>,
+    hold: DeliveryHold,
 }
 
 const RETAINED_CANONICAL_LINEAGE: usize = 65;
@@ -1032,13 +1064,13 @@ where
                 }
                 continue;
             }
-            if !self.catch_ups.is_empty() {
+            if !self.pause_requests.is_empty() {
                 self.deliver_waiting_blocks().await?;
                 if !self.paused
                     && !self.stop_requested
-                    && let Some(BeginCatchUp { owners, response }) = self.catch_ups.pop_front()
+                    && let Some(request) = self.pause_requests.pop_front()
                 {
-                    let _ = response.send(self.begin_catch_up(owners).await);
+                    self.grant_pause(request).await;
                 }
                 continue;
             }
@@ -1120,7 +1152,11 @@ where
                 let _ = response.send(result);
             }
             // The actor may be processing a block right now, so its point is not settled yet.
-            SubscriberControlCommand::BeginCatchUp(begin) => self.catch_ups.push_back(begin),
+            SubscriberControlCommand::Pause(request) => self.pause_requests.push_back(request),
+            SubscriberControlCommand::Release { response } => {
+                self.release();
+                let _ = response.send(Ok(()));
+            }
             SubscriberControlCommand::BeginRemove { owners, response } => {
                 let result = self.begin_remove(owners);
                 let _ = response.send(result);
@@ -1198,8 +1234,7 @@ where
             observation.clear();
         }
         self.interest_revision = interest_revision;
-        self.paused = false;
-        self.publish_running(point);
+        self.resume(point);
         Ok(())
     }
 
@@ -1212,13 +1247,11 @@ where
         if self.pending.is_some() {
             return Err(AmmSubscriberDriverError::TransactionInProgress);
         }
-        self.paused = true;
-        self.state.send_replace(AmmSubscriberDriverState::Paused);
+        self.pause();
         let epochs = match self.stage_and_reconcile(&plans, point).await {
             Ok(epochs) => epochs,
             Err(error) => {
-                self.paused = false;
-                self.publish_running(self.runtime.latest_snapshot().point());
+                self.resume(self.runtime.latest_snapshot().point());
                 return Err(error);
             }
         };
@@ -1244,15 +1277,13 @@ where
         }) {
             return Err(AmmSubscriberDriverError::OwnerState);
         }
-        self.paused = true;
-        self.state.send_replace(AmmSubscriberDriverState::Paused);
+        self.pause();
         for epoch in &epochs {
             if !self.subscriber.prepare_interest_owner_removal(epoch) {
                 for prepared in &epochs {
                     let _ = self.subscriber.abort_interest_owner(prepared);
                 }
-                self.paused = false;
-                self.publish_running(self.runtime.latest_snapshot().point());
+                self.resume(self.runtime.latest_snapshot().point());
                 return Err(AmmSubscriberDriverError::OwnerState);
             }
         }
@@ -1275,8 +1306,7 @@ where
             .get(plan.owner())
             .cloned()
             .ok_or(AmmSubscriberDriverError::OwnerState)?;
-        self.paused = true;
-        self.state.send_replace(AmmSubscriberDriverState::Paused);
+        self.pause();
         let block = state_point_block(point);
         let replacement = match self.subscriber.stage_interest_owner_replacement(
             plan.owner().clone(),
@@ -1285,8 +1315,7 @@ where
         ) {
             Ok(epoch) => epoch,
             Err(error) => {
-                self.paused = false;
-                self.publish_running(self.runtime.latest_snapshot().point());
+                self.resume(self.runtime.latest_snapshot().point());
                 return Err(error.into());
             }
         };
@@ -1296,8 +1325,7 @@ where
             .await
         {
             let _ = self.subscriber.abort_interest_owner(&replacement);
-            self.paused = false;
-            self.publish_running(self.runtime.latest_snapshot().point());
+            self.resume(self.runtime.latest_snapshot().point());
             return Err(error.into());
         }
         let id = self.allocate_transaction()?;
@@ -1387,8 +1415,7 @@ where
             observation.clear();
         }
         self.interest_revision = interest_revision;
-        self.paused = false;
-        self.publish_running(point);
+        self.resume(point);
         Ok(())
     }
 
@@ -1415,8 +1442,7 @@ where
                 let _ = self.subscriber.abort_interest_owner(&replacement);
             }
         }
-        self.paused = false;
-        self.publish_running(self.runtime.latest_snapshot().point());
+        self.resume(self.runtime.latest_snapshot().point());
         Ok(())
     }
 
@@ -2340,7 +2366,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::SealReason;
+    use super::{DeliveryHold, SealReason};
     use crate::alloy_consensus::Header as ConsensusHeader;
     use crate::alloy_network::Ethereum;
     use alloy_primitives::{Address, B256, Bytes, Log as PrimitiveLog, U256, keccak256};
@@ -2461,7 +2487,8 @@ mod tests {
                     observation: None,
                     highest_observed_block: None,
                     log_stream_floor: 0,
-                    catch_ups: VecDeque::new(),
+                    pause_requests: VecDeque::new(),
+                    hold: DeliveryHold::default(),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3049,7 +3076,8 @@ mod tests {
                     observation: None,
                     highest_observed_block: None,
                     log_stream_floor: 0,
-                    catch_ups: VecDeque::new(),
+                    pause_requests: VecDeque::new(),
+                    hold: DeliveryHold::default(),
                 };
 
                 let attach = runtime.attach_subscriber_control(control);
@@ -3143,7 +3171,8 @@ mod tests {
                     observation: None,
                     highest_observed_block: None,
                     log_stream_floor: 0,
-                    catch_ups: VecDeque::new(),
+                    pause_requests: VecDeque::new(),
+                    hold: DeliveryHold::default(),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3239,7 +3268,8 @@ mod tests {
                     observation: None,
                     highest_observed_block: None,
                     log_stream_floor: 0,
-                    catch_ups: VecDeque::new(),
+                    pause_requests: VecDeque::new(),
+                    hold: DeliveryHold::default(),
                 };
 
                 driver.deliver_through(old_501).await?;
@@ -3363,7 +3393,8 @@ mod tests {
                     observation: None,
                     highest_observed_block: None,
                     log_stream_floor: 0,
-                    catch_ups: VecDeque::new(),
+                    pause_requests: VecDeque::new(),
+                    hold: DeliveryHold::default(),
                 };
                 let attach = runtime.attach_subscriber_control(control);
                 tokio::pin!(attach);
@@ -3994,7 +4025,8 @@ mod tests {
             observation: None,
             highest_observed_block: None,
             log_stream_floor: 0,
-            catch_ups: VecDeque::new(),
+            pause_requests: VecDeque::new(),
+            hold: DeliveryHold::default(),
         };
         {
             let attach = runtime.attach_subscriber_control(control);

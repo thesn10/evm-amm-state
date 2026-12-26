@@ -3,6 +3,8 @@
 
 #[path = "pool_catch_up/chain.rs"]
 mod chain;
+#[path = "pool_catch_up/repairs.rs"]
+mod repairs;
 #[path = "pool_catch_up/v3.rs"]
 mod v3;
 #[path = "pool_catch_up/watched.rs"]
@@ -19,9 +21,9 @@ use chain::{Chain, GENESIS, Tx};
 use evm_amm_state::adapters::{
     AdapterRegistry, AmmCanonicalBatch, AmmColdStartOptions, AmmColdStartWorkerConfig, AmmRuntime,
     AmmRuntimeBaseline, AmmRuntimeConfig, AmmRuntimeEventKind, AmmRuntimeHandle,
-    AmmRuntimeStatusSnapshot, AmmSubscriberDriverConfig, ConcentratedLiquidityAdapter, PoolKey,
-    PoolRegistration, PoolRuntimeState, ProtocolMetadata, RuntimeOwnerId, UniswapV2Adapter,
-    UniswapV2Metadata, uniswap_v2_pair_code_seed,
+    AmmRuntimeStatusSnapshot, AmmSubscriberDriverConfig, AmmSubscriberDriverHandle,
+    ConcentratedLiquidityAdapter, PoolKey, PoolRegistration, PoolRuntimeState, ProtocolMetadata,
+    RuntimeOwnerId, UniswapV2Adapter, UniswapV2Metadata, uniswap_v2_pair_code_seed,
 };
 use evm_amm_state::alloy_network::{AnyNetwork, Ethereum};
 use evm_amm_state::revm::state::{AccountInfo, Bytecode};
@@ -75,6 +77,7 @@ async fn runtime(chain: &Chain, concurrency: usize) -> Result<AmmRuntimeHandle> 
     registry.register_adapter(Arc::new(WatchedAdapter(watched::WATCHED)))?;
     registry.register_adapter(Arc::new(WatchedAdapter(watched::RELOADED)))?;
     registry.register_adapter(Arc::new(WatchedAdapter(watched::SHARED)))?;
+    registry.register_adapter(Arc::new(WatchedAdapter(watched::SHARED_WATCHED)))?;
     registry.register_adapter(Arc::new(ConcentratedLiquidityAdapter::default()))?;
     let runtime = AmmRuntime::spawn(
         cache,
@@ -91,8 +94,8 @@ async fn runtime(chain: &Chain, concurrency: usize) -> Result<AmmRuntimeHandle> 
     Ok(runtime)
 }
 
-async fn subscribe(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<()> {
-    runtime
+async fn subscribe(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<AmmSubscriberDriverHandle> {
+    let driver = runtime
         .attach_alloy_subscriber(
             AlloySubscriber::new(
                 chain.provider::<Ethereum>().await?,
@@ -103,7 +106,7 @@ async fn subscribe(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<()> {
         )
         .await?;
     chain.wait_for_subscriber().await;
-    Ok(())
+    Ok(driver)
 }
 
 /// Wait until the runtime stands at the head of the chain.

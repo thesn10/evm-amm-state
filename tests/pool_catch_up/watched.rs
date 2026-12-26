@@ -22,10 +22,13 @@ pub const RELOADED: &str = "reloaded";
 pub const WATCHED: &str = "watched";
 /// Its logs carry the new value, and its second slot lies in the vault all pools of this kind share.
 pub const SHARED: &str = "shared";
+/// Shares the same vault slot, but asks for its slots after every log.
+pub const SHARED_WATCHED: &str = "shared-watched";
 pub const VAULT: Address = Address::repeat_byte(0xfa);
 
 fn slots(protocol: &str, address: Address) -> [(Address, U256); 2] {
-    let second = if protocol == SHARED { VAULT } else { address };
+    let shared = matches!(protocol, SHARED | SHARED_WATCHED);
+    let second = if shared { VAULT } else { address };
     [(address, SLOTS[0]), (second, SLOTS[1])]
 }
 
@@ -117,7 +120,7 @@ impl AmmAdapter for WatchedAdapter {
                 policy: ColdStartPolicy::Eager,
             }
         } else {
-            RepairAction::VerifySlots(SLOTS.map(|slot| (log.address, slot)).to_vec())
+            RepairAction::VerifySlots(slots(self.0, log.address).to_vec())
         };
         AdapterEventResult::event(event(UpdateQuality::RequiresRepair).with_repair(repair))
     }

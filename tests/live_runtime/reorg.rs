@@ -2,7 +2,7 @@ use super::*;
 use evm_amm_state::adapters::AmmStateQuality;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn advancing_head_supersedes_required_repair_without_a_failure_event() -> Result<()> {
+async fn an_own_log_supersedes_required_repair_without_a_failure_event() -> Result<()> {
     tokio::task::LocalSet::new()
         .run_until(async {
             let mut cache = setup_cache().await;
@@ -53,7 +53,13 @@ async fn advancing_head_supersedes_required_repair_without_a_failure_event() -> 
                 }
             })
             .await?;
-            runtime.ingest_batch(empty_canonical_batch(502)).await?;
+            runtime
+                .ingest_batch(canonical_primitive_log_batch(
+                    502,
+                    0,
+                    PrimitiveLog::new_unchecked(address, vec![topic], Bytes::new()),
+                ))
+                .await?;
             transport.release_one();
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {

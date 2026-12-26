@@ -49,10 +49,17 @@ impl Default for AmmAdoptionQueue {
 /// The storage a package leaves in the cache before its missed logs are applied.
 struct AmmPackageStorage {
     installed: Vec<AmmPreparedStorage>,
-    /// Slots of finished pools; their value is newer than what the package read.
+    /// Slots of active pools; their value is newer than what the package read.
     kept: Vec<AmmPreparedStorage>,
-    /// Pools whose logs would run on slots from another block than their own.
+    /// Pools with slots from another block than their own that their logs or a repair still change.
     mixed: BTreeSet<PoolKey>,
+}
+
+/// The value of a slot that belongs to active pools.
+pub(super) struct AmmHeldValue {
+    value: U256,
+    /// Whether one of them is usable; otherwise a repair may still replace the value.
+    pub(super) finished: bool,
 }
 
 /// A subscriber paused until its transaction is committed or aborted.
@@ -107,6 +114,7 @@ impl AmmRuntimeActor {
 
     pub(super) fn adoption_is_due(&self) -> bool {
         self.trusted
+            && !self.repair_pause.is_running()
             && !self.adoption.waiting.is_empty()
             && self.adoption.failed_at != Some(self.point)
     }
@@ -259,7 +267,7 @@ impl AmmRuntimeActor {
         .await
     }
 
-    fn stale_baseline(&self, actual: AmmStatePoint) -> AmmRuntimeCommandError {
+    pub(super) fn stale_baseline(&self, actual: AmmStatePoint) -> AmmRuntimeCommandError {
         AmmRuntimeCommandError::StaleBaseline {
             expected: self.point,
             actual,
@@ -283,7 +291,7 @@ impl AmmRuntimeActor {
         let added: Vec<_> = package.iter().map(|pool| pool.instance.clone()).collect();
         let accounts: Vec<_> = package
             .iter()
-            .filter_map(|pool| self.current_accounts(pool))
+            .filter_map(|pool| self.current_accounts(&pool.instance, pool.accounts.as_ref()))
             .collect();
         let storage = self.package_storage(&package, &logs);
         let preflight = match self.validate_accounts(&accounts) {
@@ -385,9 +393,13 @@ impl AmmRuntimeActor {
         }
     }
 
-    /// Code and balances of `pool`, except where a finished pool already verified the account.
-    fn current_accounts(&self, pool: &AmmLoadedPool) -> Option<PreparedAccountPatch> {
-        let accounts = pool.accounts.as_ref()?;
+    /// Code and balances read for `pool`, except where another pool already verified the account.
+    pub(super) fn current_accounts(
+        &self,
+        pool: &PoolInstanceId,
+        accounts: Option<&PreparedAccountPatch>,
+    ) -> Option<PreparedAccountPatch> {
+        let accounts = accounts?;
         let values = accounts.values().iter().filter(|value| {
             let address = value.address();
             let verified = matches!(
@@ -400,7 +412,8 @@ impl AmmRuntimeActor {
                     .engine
                     .ownership()
                     .pools_for_address(address)
-                    .is_empty()
+                    .iter()
+                    .all(|owner| owner == pool)
         });
         // Runtime code does not change with the block, and balances without a log stay as loaded.
         Some(PreparedAccountPatch::new(
@@ -429,12 +442,16 @@ impl AmmRuntimeActor {
     ) -> AmmPackageStorage {
         let mut installed = BTreeMap::new();
         let mut kept = BTreeMap::new();
+        let mut unsettled = BTreeSet::new();
         for pool in package {
             for entry in &pool.storage {
                 let identity = (entry.address(), entry.slot());
-                match self.finished_value(entry) {
-                    Some(value) if pool.loaded != self.point => {
-                        kept.insert(identity, value);
+                match self.held_value(&pool.instance, entry) {
+                    Some(held) if pool.loaded != self.point => {
+                        kept.insert(identity, held.value);
+                        if !held.finished {
+                            unsettled.insert(pool.registration.key.clone());
+                        }
                     }
                     _ => {
                         installed.insert(identity, (entry.value(), pool.loaded));
@@ -469,6 +486,7 @@ impl AmmRuntimeActor {
                     .any(|entry| unsafe_slots.contains(&(entry.address(), entry.slot())))
             })
             .map(|pool| pool.registration.key.clone())
+            .chain(unsettled)
             .collect();
 
         AmmPackageStorage {
@@ -484,18 +502,24 @@ impl AmmRuntimeActor {
         }
     }
 
-    /// The value a finished pool holds in the slot of `entry`.
-    fn finished_value(&self, entry: &AmmPreparedStorage) -> Option<U256> {
-        self.engine
+    /// What active pools other than `pool` hold in the slot of `entry`.
+    pub(super) fn held_value(
+        &self,
+        pool: &PoolInstanceId,
+        entry: &AmmPreparedStorage,
+    ) -> Option<AmmHeldValue> {
+        let owners = self
+            .engine
             .ownership()
-            .pools_for_slot(StateSlot::new(entry.address(), entry.slot()))
-            .iter()
-            .any(|pool| self.pool_status(pool.key()) == Some(PoolStatus::Ready))
-            .then(|| {
-                self.cache
-                    .cached_storage_value(entry.address(), entry.slot())
-            })
-            .flatten()
+            .pools_for_slot(StateSlot::new(entry.address(), entry.slot()));
+        let mut others = owners.iter().filter(|owner| *owner != pool).peekable();
+        others.peek()?;
+        Some(AmmHeldValue {
+            value: self
+                .cache
+                .cached_storage_value(entry.address(), entry.slot())?,
+            finished: others.any(|owner| self.pool_status(owner.key()) == Some(PoolStatus::Ready)),
+        })
     }
 
     /// Make the pools of `package` active; returns those that now receive live delivery.

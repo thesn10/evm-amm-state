@@ -234,9 +234,10 @@ async fn a_block_announced_before_the_new_log_stream_is_not_taken_as_empty() -> 
                 .control
                 .commit(catch_up.transaction, 0, catch_up.point)
                 .await?;
-            chain.mine(&[emit(1)]);
-            chain.mine(&[emit(1)]);
-            follow(&runtime, &chain).await?;
+            for _ in 0..2 {
+                chain.mine(&[emit(1)]);
+                follow(&runtime, &chain).await?;
+            }
             assert_eq!(delivered(driver.stats()), 3);
             runtime.shutdown().await?;
             Ok(())

@@ -76,13 +76,7 @@ impl AmmRuntimeActor {
         {
             return result;
         }
-        let action = match &scheduled.task {
-            AmmFollowUpTask::Refresh { policy, .. } => RepairAction::ColdStart {
-                pool: scheduled.pool.key().clone(),
-                policy: *policy,
-            },
-            AmmFollowUpTask::SlotPatch { slots } => RepairAction::VerifySlots(slots.clone()),
-        };
+        let action = scheduled.repair_action();
         self.next_event_sequence(2)?;
         self.scheduled_followups.remove(work);
         self.pending_pool_followup.remove(&scheduled.pool);
@@ -98,6 +92,8 @@ impl AmmRuntimeActor {
             // normal canonical delivery; never spin/retry against the same pin.
             self.repair_waiting_for_canonical
                 .insert(scheduled.pool.clone(), target);
+        } else {
+            self.repair_in_pause(&scheduled.pool);
         }
         self.retain_followup_intent(
             scheduled.pool.clone(),

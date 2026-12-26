@@ -5,6 +5,7 @@ mod attempt;
 #[cfg(test)]
 mod canonical_logs;
 mod reorg;
+mod repair_pause;
 mod repair_supersession;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1305,6 +1306,7 @@ impl AmmRuntime {
             runtime_id,
             event_free_reorg_history: reorg::EventFreeReorgHistory::new(point),
             repair_waiting_for_canonical: BTreeMap::new(),
+            repair_pause: repair_pause::AmmRepairPause::default(),
             cache,
             engine,
             commands: command_rx,
@@ -2389,6 +2391,8 @@ struct AmmScheduledFollowUpWork {
     kind: AmmWorkKind,
     task: AmmFollowUpTask,
     queued: bool,
+    /// The pool changed after the block this work reads at.
+    superseded: bool,
 }
 
 #[derive(Clone)]
@@ -2514,6 +2518,7 @@ struct AmmRuntimeActor {
     runtime_id: super::AmmRuntimeId,
     event_free_reorg_history: reorg::EventFreeReorgHistory,
     repair_waiting_for_canonical: BTreeMap<super::PoolInstanceId, AmmStatePoint>,
+    repair_pause: repair_pause::AmmRepairPause,
     cache: EvmCache,
     engine: AmmSyncEngine,
     commands: mpsc::Receiver<AmmRuntimeCommand>,
@@ -2568,6 +2573,8 @@ enum AmmActorInput {
     Control(Option<Box<AmmRuntimeCommand>>),
     Canonical(Option<AmmCanonicalCommand>),
     Adopt,
+    PauseForRepairs,
+    RepairPauseExpired,
 }
 
 fn amm_event_refs(batch: &ReactiveInputBatch<Ethereum>) -> Vec<AmmEventRef> {
@@ -2645,9 +2652,16 @@ impl AmmRuntimeActor {
                 AmmActorInput::Canonical(None) => canonical_open = false,
                 AmmActorInput::Adopt => {
                     canonical_streak = 0;
+                    self.repair_pause.yield_turn();
                     self.adopt_loaded_pools().await;
                 }
+                AmmActorInput::PauseForRepairs => {
+                    canonical_streak = 0;
+                    self.begin_repair_pause().await;
+                }
+                AmmActorInput::RepairPauseExpired => self.end_repair_pause().await,
             }
+            self.finish_repair_pause().await;
         }
         if let Some(worker) = self.cold_start_worker.take() {
             worker.shutdown_for_runtime();
@@ -2664,21 +2678,33 @@ impl AmmRuntimeActor {
         controls_open: bool,
         canonical_open: bool,
     ) -> AmmActorInput {
+        let repair = self.repair_pause_is_due();
         let adopt = self.adoption_is_due();
+        let deadline = self.repair_pause.deadline();
+        let expired = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending().await,
+            }
+        };
         if prefer_control {
             tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => AmmActorInput::Shutdown,
+                () = expired => AmmActorInput::RepairPauseExpired,
                 command = self.commands.recv(), if controls_open => AmmActorInput::Control(command.map(Box::new)),
                 command = self.canonical.recv(), if canonical_open => AmmActorInput::Canonical(command),
+                () = std::future::ready(()), if repair => AmmActorInput::PauseForRepairs,
                 () = std::future::ready(()), if adopt => AmmActorInput::Adopt,
             }
         } else {
             tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => AmmActorInput::Shutdown,
+                () = expired => AmmActorInput::RepairPauseExpired,
                 command = self.canonical.recv(), if canonical_open => AmmActorInput::Canonical(command),
                 command = self.commands.recv(), if controls_open => AmmActorInput::Control(command.map(Box::new)),
+                () = std::future::ready(()), if repair => AmmActorInput::PauseForRepairs,
                 () = std::future::ready(()), if adopt => AmmActorInput::Adopt,
             }
         }
@@ -4338,6 +4364,11 @@ impl AmmRuntimeActor {
         pool: super::PoolInstanceId,
         action: RepairAction,
     ) -> Result<AmmScheduledFollowUp, AmmRuntimeCommandError> {
+        // One repair that has not started yet can cover both, so none finishes the pool too early.
+        let action = match self.queued_repair(&pool) {
+            Some(queued) => queued.repair_action().combine(action),
+            None => action,
+        };
         let task = match action {
             RepairAction::ColdStart {
                 pool: requested,
@@ -4368,6 +4399,13 @@ impl AmmRuntimeActor {
             }
         };
         self.queue_followup(pool, AmmWorkClass::Repair, AmmWorkKind::Repair, task)
+    }
+
+    fn queued_repair(&self, pool: &super::PoolInstanceId) -> Option<&AmmScheduledFollowUpWork> {
+        let work = self.pending_pool_followup.get(pool)?;
+        self.scheduled_followups
+            .get(work)
+            .filter(|scheduled| scheduled.kind == AmmWorkKind::Repair && scheduled.queued)
     }
 
     fn queue_deferred(
@@ -4482,6 +4520,10 @@ impl AmmRuntimeActor {
             if self.engine.ownership().active_pool(pool.key()) != Some(&pool) {
                 self.pending_followup_intents.remove(&pool);
                 self.repair_waiting_for_canonical.remove(&pool);
+                self.repair_pause.forget(&pool);
+                continue;
+            }
+            if self.repair_pause.holds_back(&pool) {
                 continue;
             }
             if self.repair_waiting_for_canonical.get(&pool) == Some(&self.point) {
@@ -4497,13 +4539,17 @@ impl AmmRuntimeActor {
                 }
             };
             match result {
-                Ok(_) => {
+                Ok(scheduled) => {
                     self.pending_followup_intents.remove(&pool);
+                    if let Some(scheduled) = scheduled {
+                        self.repair_pause.include(&pool, scheduled.work());
+                    }
                 }
                 Err(AmmRuntimeCommandError::PoolAlreadyScheduled(_)) => {}
                 Err(AmmRuntimeCommandError::StalePoolInstance { .. })
                 | Err(AmmRuntimeCommandError::UnsupportedFollowUp(_)) => {
                     self.pending_followup_intents.remove(&pool);
+                    self.repair_pause.forget(&pool);
                 }
                 Err(_) => {}
             }
@@ -4581,7 +4627,9 @@ impl AmmRuntimeActor {
             if scheduled.task == task && scheduled.kind == kind {
                 return Ok(AmmScheduledFollowUp::new(pool, existing, class, kind));
             }
-            if kind != AmmWorkKind::Repair || scheduled.kind == AmmWorkKind::Repair {
+            if kind != AmmWorkKind::Repair
+                || scheduled.kind == AmmWorkKind::Repair && !scheduled.queued
+            {
                 return Err(AmmRuntimeCommandError::PoolAlreadyScheduled(
                     pool.key().clone(),
                 ));
@@ -4648,6 +4696,7 @@ impl AmmRuntimeActor {
                 kind,
                 task,
                 queued: true,
+                superseded: false,
             },
         );
         self.pending_pool_followup
@@ -4689,6 +4738,7 @@ impl AmmRuntimeActor {
             self.next_event_sequence(if is_refresh { 2 } else { 1 })?;
             if let Some(scheduled) = self.scheduled_followups.get_mut(work) {
                 scheduled.queued = false;
+                scheduled.superseded = false;
             }
             self.adjust_queue_depth(scheduled.class, -1);
             let progress = self
@@ -5098,12 +5148,7 @@ impl AmmRuntimeActor {
             .get(&work)
             .cloned()
             .ok_or_else(|| AmmRuntimeCommandError::StaleWork(work.clone()))?;
-        if baseline != self.point {
-            return Err(AmmRuntimeCommandError::StaleBaseline {
-                expected: self.point,
-                actual: baseline,
-            });
-        }
+        self.require_current_read(&scheduled, baseline)?;
         if scheduled.pool != pool
             || !matches!(scheduled.task, AmmFollowUpTask::Refresh { .. })
             || self.pending_pool_followup.get(&pool) != Some(&work)
@@ -5133,6 +5178,7 @@ impl AmmRuntimeActor {
             accounts.as_ref(),
             true,
         )?;
+        let accounts = self.current_refresh_accounts(&pool, baseline, accounts);
         if let Some(accounts) = accounts.as_ref() {
             self.cache
                 .validate_prepared_account_patch(accounts)
@@ -5148,6 +5194,10 @@ impl AmmRuntimeActor {
             ));
         }
         let interests_changed = refresh.subscription_changed();
+        if interests_changed && baseline != self.point {
+            // Nobody has listened for the new interests since the read.
+            return Err(self.stale_baseline(baseline));
+        }
         let next_interest_revision = if interests_changed {
             self.interest_revision
                 .checked_add(1)
@@ -5179,7 +5229,7 @@ impl AmmRuntimeActor {
             }
             return Err(error);
         }
-        let post_fence_valid = baseline == self.point
+        let post_fence_valid = (!interests_changed || baseline == self.point)
             && self.scheduled_followups.get(&work).is_some_and(|current| {
                 current.pool == pool && matches!(current.task, AmmFollowUpTask::Refresh { .. })
             })
@@ -5190,10 +5240,7 @@ impl AmmRuntimeActor {
                 let _ = subscriber.abort(transaction).await;
             }
             if baseline != self.point {
-                return Err(AmmRuntimeCommandError::StaleBaseline {
-                    expected: self.point,
-                    actual: baseline,
-                });
+                return Err(self.stale_baseline(baseline));
             }
             return Err(AmmRuntimeCommandError::StaleWork(work));
         }
@@ -5239,6 +5286,7 @@ impl AmmRuntimeActor {
         {
             return Err(AmmRuntimeCommandError::Subscriber(error.to_string()));
         }
+        let storage = self.current_storage(&pool, baseline, storage);
         let storage_rollback = self.apply_prepared_storage(&storage);
         if let Err(error) = self.engine.commit_pool_refresh(refresh) {
             self.restore_prepared_storage(&storage_rollback);
@@ -5339,12 +5387,7 @@ impl AmmRuntimeActor {
         let AmmFollowUpTask::SlotPatch { slots } = &scheduled.task else {
             return Err(AmmRuntimeCommandError::StaleWork(work));
         };
-        if baseline != self.point {
-            return Err(AmmRuntimeCommandError::StaleBaseline {
-                expected: self.point,
-                actual: baseline,
-            });
-        }
+        self.require_current_read(&scheduled, baseline)?;
         if scheduled.pool != pool
             || self.pending_pool_followup.get(&pool) != Some(&work)
             || self.engine.ownership().active_pool(pool.key()) != Some(&pool)
@@ -5411,6 +5454,7 @@ impl AmmRuntimeActor {
         let event_count = 1 + usize::from(repair) + usize::from(health_changes);
         let (version, first_sequence) = self.next_commit_identity(event_count)?;
         let permit = self.reserve_critical().await?;
+        let storage = self.current_storage(&pool, baseline, storage);
         let storage_rollback = self.apply_prepared_storage(&storage);
         if repair || extends_declared {
             let refresh = self
@@ -5560,9 +5604,10 @@ impl AmmRuntimeActor {
         error: AmmAttemptError,
     ) -> Result<(), AmmRuntimeCommandError> {
         let superseded = error.superseded(self.point.chain_id()).is_some();
+        let transient = error.is_transient();
         if let Some(scheduled) = self.scheduled_followups.remove(work) {
             let repair = scheduled.kind == AmmWorkKind::Repair;
-            let retry = superseded.then(|| {
+            let retry = (superseded || repair && transient).then(|| {
                 let intent = match &scheduled.task {
                     AmmFollowUpTask::Refresh { policy, .. } if repair => {
                         AmmPendingFollowUpIntent::Repair(RepairAction::ColdStart {
@@ -5615,11 +5660,15 @@ impl AmmRuntimeActor {
             });
             self.publish_runtime_events(events)?;
             if let Some((pool, intent)) = retry {
+                if !superseded {
+                    self.repair_waiting_for_canonical
+                        .insert(pool.clone(), self.point);
+                } else if repair {
+                    self.repair_in_pause(&pool);
+                }
                 self.retain_followup_intent(pool, intent);
-                self.drain_followup_intents();
-            } else {
-                self.drain_followup_intents();
             }
+            self.drain_followup_intents();
             return Ok(());
         }
         if let Some(scheduled) = self.scheduled_discovery.remove(work) {
@@ -6347,6 +6396,7 @@ impl AmmRuntimeActor {
         }
         self.pending_followup_intents.remove(&pool);
         self.repair_waiting_for_canonical.remove(&pool);
+        self.repair_pause.forget(&pool);
         self.registration_evidence.remove(&pool);
         self.registration_revalidation.remove(&pool);
         self.pending_revalidations
@@ -7013,6 +7063,13 @@ impl AmmRuntimeActor {
         );
         self.event_free_reorg_history
             .record(block, has_logs, next_point.chain_id());
+        if dropped_hashes.is_empty() && !published.requires_full_refresh() {
+            let changed = published.pool_changes().iter().map(|change| change.pool());
+            let repaired = pending_repairs.iter().map(|repair| repair.pool());
+            self.supersede_reads(Some(&changed.chain(repaired).cloned().collect()));
+        } else {
+            self.supersede_reads(None);
+        }
         for (pool, action, revalidation) in reorg_actions {
             if self.engine.ownership().active_pool(pool.key()) != Some(&pool) {
                 continue;

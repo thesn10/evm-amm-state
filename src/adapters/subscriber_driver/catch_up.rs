@@ -38,9 +38,23 @@ pub(crate) struct AmmSubscriberCatchUp {
     pub(crate) expired: BTreeSet<HandlerId>,
 }
 
-pub(super) struct BeginCatchUp {
-    pub(super) owners: Vec<AmmLoadedOwner>,
-    pub(super) response: oneshot::Sender<Result<AmmSubscriberCatchUp, AmmSubscriberDriverError>>,
+/// A pause that starts after every block already received.
+pub(super) enum PauseRequest {
+    CatchUp {
+        owners: Vec<AmmLoadedOwner>,
+        response: oneshot::Sender<Result<AmmSubscriberCatchUp, AmmSubscriberDriverError>>,
+    },
+    Hold {
+        response: oneshot::Sender<Result<Instant, AmmSubscriberDriverError>>,
+    },
+}
+
+/// Why and since when delivery is paused beyond a transaction.
+#[derive(Default)]
+pub(super) struct DeliveryHold {
+    /// Transactions inside a held pause do not end it.
+    held: bool,
+    since: Option<Instant>,
 }
 
 impl AmmSubscriberControl {
@@ -50,9 +64,21 @@ impl AmmSubscriberControl {
         owners: Vec<AmmLoadedOwner>,
     ) -> Result<AmmSubscriberCatchUp, AmmSubscriberDriverError> {
         self.request(|response| {
-            SubscriberControlCommand::BeginCatchUp(BeginCatchUp { owners, response })
+            SubscriberControlCommand::Pause(PauseRequest::CatchUp { owners, response })
         })
         .await
+    }
+
+    /// Pause delivery at the newest block until [`Self::release`], at the latest by the
+    /// returned time.
+    pub(crate) async fn hold(&self) -> Result<Instant, AmmSubscriberDriverError> {
+        self.request(|response| SubscriberControlCommand::Pause(PauseRequest::Hold { response }))
+            .await
+    }
+
+    pub(crate) async fn release(&self) -> Result<(), AmmSubscriberDriverError> {
+        self.request(|response| SubscriberControlCommand::Release { response })
+            .await
     }
 }
 
@@ -83,7 +109,53 @@ where
         Ok(())
     }
 
-    pub(super) async fn begin_catch_up(
+    pub(super) async fn grant_pause(&mut self, request: PauseRequest) {
+        match request {
+            PauseRequest::CatchUp { owners, response } => {
+                let _ = response.send(self.begin_catch_up(owners).await);
+            }
+            PauseRequest::Hold { response } => {
+                self.hold.held = true;
+                self.pause();
+                let limit = self.subscriber.config().canonical_head_request_timeout;
+                if response.send(Ok(Instant::now() + limit)).is_err() {
+                    self.release();
+                }
+            }
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        self.hold.held = false;
+        if self.pending.is_none() {
+            self.resume(self.runtime.latest_snapshot().point());
+        }
+    }
+
+    pub(super) fn pause(&mut self) {
+        self.paused = true;
+        self.hold.since.get_or_insert_with(Instant::now);
+        self.state.send_replace(AmmSubscriberDriverState::Paused);
+    }
+
+    /// End a transaction's pause at `point`, unless delivery is held beyond it.
+    pub(super) fn resume(&mut self, point: AmmStatePoint) {
+        if self.hold.held {
+            return;
+        }
+        self.paused = false;
+        if let Some(since) = self.hold.since.take() {
+            let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+            AmmSubscriberDriverCounters::add(&self.stats.delivery_pauses, 1);
+            AmmSubscriberDriverCounters::add(&self.stats.delivery_paused_micros, micros);
+            self.stats
+                .longest_delivery_pause_micros
+                .fetch_max(micros, AtomicOrdering::Relaxed);
+        }
+        self.publish_running(point);
+    }
+
+    async fn begin_catch_up(
         &mut self,
         owners: Vec<AmmLoadedOwner>,
     ) -> Result<AmmSubscriberCatchUp, AmmSubscriberDriverError> {
@@ -100,8 +172,7 @@ where
             self.retains_block(owner.loaded.block_number(), owner.loaded.block_hash())
         });
 
-        self.paused = true;
-        self.state.send_replace(AmmSubscriberDriverState::Paused);
+        self.pause();
         let staged = self.stage(
             current.iter().chain(&expired).map(|owner| &owner.plan),
             state_point_block(point),
@@ -122,8 +193,7 @@ where
             Err(error) => Err(error),
         };
         let (epochs, logs) = result.inspect_err(|_| {
-            self.paused = false;
-            self.publish_running(point);
+            self.resume(point);
         })?;
 
         let transaction = self.allocate_transaction()?;
