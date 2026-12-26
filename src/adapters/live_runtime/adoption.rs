@@ -390,7 +390,7 @@ impl AmmRuntimeActor {
         if let Some((subscriber, transaction)) = pause
             && subscriber.abort(transaction).await.is_err()
         {
-            self.mark_untrusted();
+            self.detach_subscriber();
         }
     }
 

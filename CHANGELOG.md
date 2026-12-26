@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A subscriber driver that fails or stops no longer leaves the runtime
+  `Untrusted`: the runtime detaches it, keeps the last complete block and accepts
+  a new driver, which continues after that block. A jump the driver cannot walk
+  (a replaced block, or a gap longer than its retained history) delivers the
+  newest header alone, so the pools reload in place.
 - Queued cold starts, discoveries and repairs load at the block that is current
   when a worker starts them, not when they were queued, and a started job runs
   its remaining rounds before new jobs of its class.

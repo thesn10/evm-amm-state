@@ -175,7 +175,7 @@ where
         self.pause();
         let staged = self.stage(
             current.iter().chain(&expired).map(|owner| &owner.plan),
-            state_point_block(point),
+            SubscriberOwnerStart::PostBlock(state_point_block(point)),
         );
         let result = match staged {
             Ok(epochs) => {

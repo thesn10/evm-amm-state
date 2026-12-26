@@ -631,6 +631,9 @@ impl AmmRuntimeHandle {
     }
 }
 
+/// A driver's own handle on its control channel, by which the runtime knows it again.
+pub(crate) struct AmmSubscriberLink(mpsc::WeakSender<SubscriberControlCommand>);
+
 #[derive(Clone)]
 pub(crate) struct AmmSubscriberControl {
     commands: mpsc::Sender<SubscriberControlCommand>,
@@ -668,6 +671,12 @@ impl From<AmmPoolSubscriptionPlan> for AmmSubscriberOwnerPlan {
 }
 
 impl AmmSubscriberControl {
+    pub(crate) fn is_behind(&self, link: &AmmSubscriberLink) -> bool {
+        link.0
+            .upgrade()
+            .is_some_and(|link| link.same_channel(&self.commands))
+    }
+
     async fn request<T>(
         &self,
         command: impl FnOnce(
@@ -750,24 +759,28 @@ impl AmmSubscriberControl {
         interest_revision: u64,
         point: AmmStatePoint,
     ) -> Result<(), AmmSubscriberDriverError> {
-        self.request(|response| SubscriberControlCommand::Commit {
-            transaction,
-            interest_revision,
-            point,
-            response,
-        })
-        .await
+        let committed = self
+            .request(|response| SubscriberControlCommand::Commit {
+                transaction,
+                interest_revision,
+                point,
+                response,
+            })
+            .await;
+        nothing_left_if_ended(committed)
     }
 
     pub(crate) async fn abort(
         &self,
         transaction: SubscriberTransaction,
     ) -> Result<(), AmmSubscriberDriverError> {
-        self.request(|response| SubscriberControlCommand::Abort {
-            transaction,
-            response,
-        })
-        .await
+        let aborted = self
+            .request(|response| SubscriberControlCommand::Abort {
+                transaction,
+                response,
+            })
+            .await;
+        nothing_left_if_ended(aborted)
     }
 
     async fn shutdown(&self, report_loss: bool) -> Result<(), AmmSubscriberDriverError> {
@@ -793,6 +806,16 @@ impl AmmSubscriberControl {
                 });
             }
         }
+    }
+}
+
+/// A driver that ended holds no staged owner; the next one adopts what the runtime then holds.
+fn nothing_left_if_ended(
+    result: Result<(), AmmSubscriberDriverError>,
+) -> Result<(), AmmSubscriberDriverError> {
+    match result {
+        Err(AmmSubscriberDriverError::Closed) => Ok(()),
+        result => result,
     }
 }
 
@@ -940,7 +963,7 @@ where
         pause_requests: VecDeque::new(),
         hold: DeliveryHold::default(),
     };
-    tokio::spawn(actor.run());
+    tokio::spawn(actor.run(AmmSubscriberLink(control.commands.downgrade())));
     Ok((
         control.clone(),
         AmmSubscriberDriverHandle {
@@ -1018,7 +1041,8 @@ impl<P> AlloyAmmSubscriberDriver<P>
 where
     P: Provider<Ethereum> + Clone + Send + Sync + 'static,
 {
-    async fn run(mut self) {
+    /// Run until stopped or failed, and hand delivery back before saying so.
+    async fn run(mut self, own: AmmSubscriberLink) {
         let result = match self
             .subscriber
             .register_interests(&self.initial_interests)
@@ -1027,39 +1051,31 @@ where
             Ok(()) => self.run_inner().await,
             Err(error) => Err(error.into()),
         };
-        let message = match result {
-            Err(error) => {
-                let message = error.to_string();
-                self.state
-                    .send_replace(AmmSubscriberDriverState::Failed(message.clone()));
-                Some(message)
-            }
-            Ok(()) if self.report_stop && !self.runtime.shutdown_requested() => {
-                Some("AMM subscriber driver stopped before runtime shutdown".to_owned())
-            }
-            Ok(()) => None,
+        let ended = match &result {
+            Err(error) => AmmSubscriberDriverState::Failed(error.to_string()),
+            Ok(()) => AmmSubscriberDriverState::Stopped,
         };
-        if let Some(message) = message {
-            let runtime = self.runtime.clone();
-            tokio::spawn(async move {
-                let _ = runtime.report_subscriber_failure(message).await;
-            });
+        let report = result.is_err() || (self.report_stop && !self.runtime.shutdown_requested());
+        let (runtime, state) = (self.runtime.clone(), self.state.clone());
+
+        // The actor may await an answer from this driver, which only dropping it gives
+        drop(self);
+        if report {
+            let _ = runtime.report_subscriber_ended(own).await;
         }
+        state.send_replace(ended);
     }
 
     async fn run_inner(&mut self) -> Result<(), AmmSubscriberDriverError> {
         loop {
             if self.stop_requested {
-                self.state.send_replace(AmmSubscriberDriverState::Stopped);
                 return Ok(());
             }
             if self.paused {
                 let Some(command) = self.commands.recv().await else {
-                    self.state.send_replace(AmmSubscriberDriverState::Stopped);
                     return Ok(());
                 };
                 if self.handle_control(command).await? {
-                    self.state.send_replace(AmmSubscriberDriverState::Stopped);
                     return Ok(());
                 }
                 continue;
@@ -1111,19 +1127,12 @@ where
             match outcome {
                 SubscriberDriverPoll::Control(Some(command)) => {
                     if self.handle_control(command).await? {
-                        self.state.send_replace(AmmSubscriberDriverState::Stopped);
                         return Ok(());
                     }
                 }
-                SubscriberDriverPoll::Control(None) => {
-                    self.state.send_replace(AmmSubscriberDriverState::Stopped);
-                    return Ok(());
-                }
+                SubscriberDriverPoll::Control(None) => return Ok(()),
                 SubscriberDriverPoll::Batch(Some(batch)) => self.handle_batch(batch).await?,
-                SubscriberDriverPoll::Batch(None) => {
-                    self.state.send_replace(AmmSubscriberDriverState::Stopped);
-                    return Ok(());
-                }
+                SubscriberDriverPoll::Batch(None) => return Ok(()),
                 _ => return Err(AmmSubscriberDriverError::Closed),
             }
         }
@@ -1215,7 +1224,14 @@ where
             return Err(AmmSubscriberDriverError::TransactionInProgress);
         }
         self.prepare_event_only_sources(&plans).await?;
-        let epochs = self.stage_and_reconcile(&plans, point).await?;
+        let epochs = match self.stage_and_reconcile(&plans, point).await {
+            // The block was replaced meanwhile: the next head does not connect to it, which
+            // makes the runtime reload its pools.
+            Err(error) if self.is_replaced_block(&error) => {
+                self.stage(plans.iter(), SubscriberOwnerStart::Live)?
+            }
+            epochs => epochs?,
+        };
         if !epochs.iter().all(|epoch| {
             self.subscriber.interest_owner_state(epoch) == Some(SubscriberOwnerState::Staged)
         }) {
@@ -1233,9 +1249,23 @@ where
         if let Some(observation) = self.observation.as_mut() {
             observation.clear();
         }
+        // The first block the log stream shows may have begun before an owner was subscribed
+        if !plans.is_empty() {
+            self.log_stream_floor = u64::MAX;
+        }
         self.interest_revision = interest_revision;
         self.resume(point);
         Ok(())
+    }
+
+    /// Whether owners cannot be certified at a block the chain no longer has.
+    fn is_replaced_block(&self, error: &AmmSubscriberDriverError) -> bool {
+        self.canonical_log_source != CanonicalLogSource::SubscriptionOnly
+            && matches!(
+                error,
+                AmmSubscriberDriverError::Owner(owner)
+                    if matches!(**owner, SubscriberOwnerError::BlockMismatch { .. })
+            )
     }
 
     async fn begin_add(
@@ -1452,7 +1482,7 @@ where
         point: AmmStatePoint,
     ) -> Result<Vec<SubscriberOwnerEpoch>, AmmSubscriberDriverError> {
         let block = state_point_block(point);
-        let epochs = self.stage(plans.iter(), block)?;
+        let epochs = self.stage(plans.iter(), SubscriberOwnerStart::PostBlock(block))?;
         if let Err(error) = self
             .subscriber
             .reconcile_interest_owners(&epochs, block)
@@ -1467,14 +1497,14 @@ where
     fn stage<'a>(
         &mut self,
         plans: impl Iterator<Item = &'a AmmSubscriberOwnerPlan>,
-        block: BlockRef,
+        start: SubscriberOwnerStart,
     ) -> Result<Vec<SubscriberOwnerEpoch>, AmmSubscriberDriverError> {
         let mut epochs = Vec::new();
         for plan in plans {
             let epoch = match self.subscriber.stage_interest_owner(
                 plan.owner().clone(),
                 plan.interests(),
-                SubscriberOwnerStart::PostBlock(block),
+                start.clone(),
             ) {
                 Ok(epoch) => epoch,
                 Err(error) => {
@@ -1917,7 +1947,15 @@ where
                 .await;
         }
         let children = self.pending_descendants(&header);
-        let mut lineage = self.delivery_lineage(header).await?;
+        let mut lineage = match self.delivery_lineage(header.clone()).await {
+            // Without its parents the runtime reloads its pools at this block.
+            Err(AmmSubscriberDriverError::ReorgBeyondRetainedLineage { .. }) => {
+                // No block before the jump may stand in for one a pool catch-up has to read
+                self.canonical_lineage.clear();
+                vec![header]
+            }
+            lineage => lineage?,
+        };
         // A gap or replacement invalidates the entire assembly proof, including
         // a decision computed before the parent walk. A one-block same-height
         // replacement also belongs here: old successor/coverage watermarks do
@@ -2073,6 +2111,16 @@ where
             .first_key_value()
             .map(|(number, _)| *number)
             .unwrap_or(replacement);
+        // A longer gap than the retained history is jumped, not walked
+        let newest_retained = self.canonical_lineage.keys().next_back();
+        if newest_retained.is_some_and(|newest| {
+            replacement > newest.saturating_add(RETAINED_CANONICAL_LINEAGE as u64)
+        }) {
+            return Err(AmmSubscriberDriverError::ReorgBeyondRetainedLineage {
+                oldest_retained,
+                replacement,
+            });
+        }
         let mut descending = vec![header];
         loop {
             let current = descending

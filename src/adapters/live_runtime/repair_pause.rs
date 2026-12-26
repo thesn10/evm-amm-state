@@ -171,7 +171,7 @@ impl AmmRuntimeActor {
         if let Some(subscriber) = &self.subscriber
             && subscriber.release().await.is_err()
         {
-            self.mark_untrusted();
+            self.detach_subscriber();
         }
     }
 }

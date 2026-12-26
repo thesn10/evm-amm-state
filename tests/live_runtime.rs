@@ -1273,16 +1273,24 @@ async fn alloy_driver_attaches_paused_then_stops_without_stranding_the_actor() -
                 }
             })
             .await?;
-            let mut status = runtime.subscribe_status();
-            tokio::time::timeout(std::time::Duration::from_millis(100), async {
-                while status.borrow().health() != AmmRuntimeHealth::Untrusted {
-                    status
-                        .changed()
-                        .await
-                        .expect("runtime status remains observable");
-                }
-            })
-            .await?;
+            // The runtime has let go of the driver by the time it says it failed
+            assert_ne!(
+                runtime.latest_status().health(),
+                AmmRuntimeHealth::Untrusted
+            );
+            let asserter = Asserter::new();
+            asserter.push_success(&U256::from(1));
+            let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+            runtime
+                .attach_alloy_subscriber(
+                    AlloySubscriber::new(
+                        provider,
+                        SubscriberMode::Auto,
+                        SubscriberConfig::default(),
+                    ),
+                    AmmSubscriberDriverConfig::default(),
+                )
+                .await?;
             assert!(matches!(
                 driver.shutdown().await,
                 Err(AmmSubscriberDriverError::Closed)

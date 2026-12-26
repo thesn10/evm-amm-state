@@ -1934,16 +1934,17 @@ impl AmmRuntimeHandle {
         result.await.map_err(|_| AmmRuntimeCommandError::Closed)?
     }
 
-    pub(crate) async fn report_subscriber_failure(
+    /// Detach the driver behind `driver`; a later one may already be attached.
+    pub(crate) async fn report_subscriber_ended(
         &self,
-        message: String,
+        driver: super::subscriber_driver::AmmSubscriberLink,
     ) -> Result<(), AmmRuntimeCommandError> {
         let (response, result) = oneshot::channel();
         self.commands
-            .send(AmmRuntimeCommand::ReportSubscriberFailure { message, response })
+            .send(AmmRuntimeCommand::SubscriberEnded { driver, response })
             .await
             .map_err(|_| AmmRuntimeCommandError::Closed)?;
-        result.await.map_err(|_| AmmRuntimeCommandError::Closed)?
+        result.await.map_err(|_| AmmRuntimeCommandError::Closed)
     }
 
     pub(crate) async fn ingest_subscriber_batch(
@@ -2321,9 +2322,9 @@ enum AmmRuntimeCommand {
         subscriber: AmmSubscriberControl,
         response: oneshot::Sender<Result<(), AmmRuntimeCommandError>>,
     },
-    ReportSubscriberFailure {
-        message: String,
-        response: oneshot::Sender<Result<(), AmmRuntimeCommandError>>,
+    SubscriberEnded {
+        driver: super::subscriber_driver::AmmSubscriberLink,
+        response: oneshot::Sender<()>,
     },
     SubscribeChanges {
         response: oneshot::Sender<Result<AmmChangeSubscription, AmmRuntimeCommandError>>,
@@ -2861,9 +2862,12 @@ impl AmmRuntimeActor {
             } => {
                 let _ = response.send(self.attach_subscriber(subscriber).await);
             }
-            AmmRuntimeCommand::ReportSubscriberFailure { message, response } => {
-                self.mark_untrusted();
-                let _ = response.send(Err(AmmRuntimeCommandError::Subscriber(message)));
+            AmmRuntimeCommand::SubscriberEnded { driver, response } => {
+                let attached = self.subscriber.as_ref();
+                if attached.is_some_and(|attached| attached.is_behind(&driver)) {
+                    self.detach_subscriber();
+                }
+                let _ = response.send(());
             }
             AmmRuntimeCommand::SubscribeChanges { response } => {
                 let _ = response.send(self.subscribe_changes());
@@ -2983,6 +2987,19 @@ impl AmmRuntimeActor {
         self.subscriber = Some(subscriber);
         self.publish_live_transitions(transitions)?;
         Ok(())
+    }
+
+    /// Let go of a delivery that ended; the state stays that of the last complete block.
+    fn detach_subscriber(&mut self) {
+        if let Some(subscriber) = self.subscriber.take() {
+            subscriber.shutdown_for_runtime();
+        }
+        self.engine.discard_preconfirmation(&mut self.cache);
+        self.preconfirmations.send_replace(None);
+
+        // Repairs waiting for a pause would wait for ever
+        self.repair_pause = Default::default();
+        self.drain_followup_intents();
     }
 
     async fn add_adapter(
