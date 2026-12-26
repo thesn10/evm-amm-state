@@ -88,7 +88,6 @@ async fn blocks_mined_without_a_driver_are_applied_exactly_once() -> Result<()> 
 
 /// Two loading pools contradict each other over one missed log; a third pool has nothing to do with it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a failed package still fences the whole runtime instead of its pools"]
 async fn a_failed_catch_up_leaves_other_pools_live() -> Result<()> {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -114,6 +113,56 @@ async fn a_failed_catch_up_leaves_other_pools_live() -> Result<()> {
                 runtime.latest_status().health(),
                 AmmRuntimeHealth::Untrusted
             );
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+/// A node that does not answer is asked again, longer each time, without a block to wake the runtime.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_waits_for_a_node_that_does_not_answer() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let (first, second) = (v2_pool(&chain, 0x31), v2_pool(&chain, 0x32));
+            let runtime = runtime(&chain, 1).await?;
+            subscribe(&runtime, &chain).await?;
+            runtime
+                .queue_cold_start(vec![first], AmmColdStartOptions::default())
+                .await?;
+            usable(&runtime, 1).await;
+            let mut events = runtime.subscribe_events();
+
+            chain.hold("eth_call");
+            chain.hold("eth_getStorageAt");
+            runtime
+                .queue_cold_start(vec![second.clone()], AmmColdStartOptions::default())
+                .await?;
+            chain.mine(&[sync(0x32, 70)]);
+            follow(&runtime, &chain).await?;
+            chain.refuse_with(429);
+            chain.on_request(|_, method| match method {
+                "eth_getLogs" => Err("too many requests".to_owned()),
+                _ => Ok(()),
+            });
+            let asked = chain.requests("eth_getLogs").len();
+            chain.release("eth_call");
+            chain.release("eth_getStorageAt");
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
+
+            // At once, then after 1 s and another 2 s
+            assert_eq!(chain.requests("eth_getLogs").len() - asked, 3);
+            let failures = delivery_failures(&mut events).await;
+            assert_eq!(failures, [(Some(AmmReadClass::Unanswered), 1); 3]);
+            assert_ne!(
+                runtime.latest_status().health(),
+                AmmRuntimeHealth::Untrusted
+            );
+
+            chain.on_request(|_, _| Ok(()));
+            usable(&runtime, 2).await;
+            assert_same_as_fresh(&runtime, &chain, second).await?;
             runtime.shutdown().await?;
             Ok(())
         })

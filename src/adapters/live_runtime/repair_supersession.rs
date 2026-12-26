@@ -1,7 +1,9 @@
 //! Typed repair supersession. No provider observation is installed as state.
 
 use super::*;
-use evm_fork_cache::reactive::SubscriberOwnerError;
+use crate::adapters::AmmReadError;
+use crate::adapters::runtime::AmmReadClass;
+use evm_fork_cache::reactive::{SubscriberError, SubscriberOwnerError};
 
 pub(super) fn subscriber_error(
     error: super::super::AmmSubscriberDriverError,
@@ -21,7 +23,33 @@ pub(super) fn subscriber_error(
             actual_hash: *actual_hash,
         };
     }
-    AmmRuntimeCommandError::Subscriber(error.to_string())
+    match read_error(&error) {
+        Some(read) => AmmRuntimeCommandError::Read(read),
+        None => AmmRuntimeCommandError::Subscriber(error.to_string()),
+    }
+}
+
+/// The provider read behind `error`, if one failed.
+fn read_error(error: &super::super::AmmSubscriberDriverError) -> Option<AmmReadError> {
+    use super::super::AmmSubscriberDriverError::{Owner, Provider, Subscriber};
+
+    let subscriber = |error: &SubscriberError| match error {
+        SubscriberError::Provider(message) => Some(AmmReadError::text(message)),
+        _ => None,
+    };
+    match error {
+        Provider(read) => Some(read.clone()),
+        Subscriber(error) => subscriber(error),
+        Owner(owner) => match owner.as_ref() {
+            SubscriberOwnerError::Subscriber(error) => subscriber(error),
+            SubscriberOwnerError::BlockUnavailable(_) => Some(AmmReadError {
+                class: AmmReadClass::Errored,
+                message: owner.to_string(),
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub(super) fn superseded_points(

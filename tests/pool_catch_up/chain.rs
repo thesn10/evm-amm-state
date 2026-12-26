@@ -82,6 +82,7 @@ struct State {
     requests: Vec<(String, Value)>,
     reads: Vec<Read>,
     hook: Option<Hook>,
+    error_code: i64,
     delay: Duration,
     muted: bool,
     salt: u64,
@@ -109,6 +110,7 @@ impl Chain {
                 requests: Vec::new(),
                 reads: Vec::new(),
                 hook: None,
+                error_code: -32000,
                 delay: Duration::ZERO,
                 muted: false,
                 salt: 0,
@@ -243,6 +245,11 @@ impl Chain {
         self.state.lock().unwrap().delay = delay;
     }
 
+    /// Answer the hook's errors with this JSON-RPC code.
+    pub fn refuse_with(&self, code: i64) {
+        self.state.lock().unwrap().error_code = code;
+    }
+
     /// Run `hook` with the method of every request just before it is answered; its error is the answer.
     pub fn on_request(
         &self,
@@ -307,7 +314,7 @@ impl Chain {
         let body = match answer {
             Ok(result) => json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
             Err(message) => {
-                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":message}})
+                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":self.state.lock().unwrap().error_code,"message":message}})
             }
         };
         let _ = connection.send(body);

@@ -5,6 +5,7 @@ use super::super::subscriber_driver::{AmmLoadedOwner, SubscriberTransaction};
 use super::super::{
     AmmPendingRepair, AmmPoolReactiveHandler, ColdStartPolicy, PoolInstanceId, PoolStatus,
 };
+use super::adoption_queue::AmmAdoptionFailure;
 use super::*;
 use evm_fork_cache::PreparedAccountPatch;
 use evm_fork_cache::cache::CodeSeedState;
@@ -19,30 +20,35 @@ pub(super) struct AmmLoadedPool {
     storage: Vec<AmmPreparedStorage>,
     accounts: Option<PreparedAccountPatch>,
     deferred: Vec<DeferredWork>,
+    /// Failed attempts to join alone.
+    pub(super) errors: u32,
+    pub(super) not_before: Option<tokio::time::Instant>,
 }
 
 impl AmmLoadedPool {
+    /// A pool without read state, for the queue tests.
+    #[cfg(test)]
+    pub(super) fn new(
+        work: RuntimeWorkId,
+        instance: PoolInstanceId,
+        registration: PoolRegistration,
+        loaded: AmmStatePoint,
+    ) -> Self {
+        Self {
+            work,
+            instance,
+            registration,
+            loaded,
+            storage: Vec::new(),
+            accounts: None,
+            deferred: Vec::new(),
+            errors: 0,
+            not_before: None,
+        }
+    }
+
     fn handler(&self) -> HandlerId {
         AmmPoolReactiveHandler::handler_id(&self.instance)
-    }
-}
-
-/// Loaded pools waiting to join together.
-pub(super) struct AmmAdoptionQueue {
-    waiting: VecDeque<AmmLoadedPool>,
-    /// Halved after a failure, so that one bad pool cannot hold up the others.
-    package_limit: usize,
-    /// The point the last failed attempt began at; the next one waits for another.
-    failed_at: Option<AmmStatePoint>,
-}
-
-impl Default for AmmAdoptionQueue {
-    fn default() -> Self {
-        Self {
-            waiting: VecDeque::new(),
-            package_limit: usize::MAX,
-            failed_at: None,
-        }
     }
 }
 
@@ -88,6 +94,8 @@ impl AmmRuntimeActor {
             storage,
             accounts,
             deferred,
+            errors: 0,
+            not_before: None,
         };
         self.loaded_pool_plan(&pool)?;
         self.validate_loaded_pool(&pool)?;
@@ -104,7 +112,7 @@ impl AmmRuntimeActor {
         }
         self.pending_lifecycles
             .insert(instance.clone(), PoolRuntimeState::CatchingUp);
-        self.adoption.waiting.push_back(pool);
+        self.adoption.push(pool);
         self.publish_runtime_events(vec![AmmRuntimeEventKind::PoolLifecycleTransition {
             pool: instance,
             from: PoolRuntimeState::Hydrating,
@@ -113,10 +121,7 @@ impl AmmRuntimeActor {
     }
 
     pub(super) fn adoption_is_due(&self) -> bool {
-        self.trusted
-            && !self.repair_pause.is_running()
-            && !self.adoption.waiting.is_empty()
-            && self.adoption.failed_at != Some(self.point)
+        self.trusted && !self.repair_pause.is_running() && self.adoption.is_due(self.point)
     }
 
     /// Let the waiting pools join in one pause; pools that cannot are tried again or given up.
@@ -124,38 +129,60 @@ impl AmmRuntimeActor {
         self.engine.discard_preconfirmation(&mut self.cache);
         self.preconfirmations.send_replace(None);
 
-        let count = self.adoption.package_limit.min(self.adoption.waiting.len());
-        let mut package = Vec::with_capacity(count);
-        for pool in self.adoption.waiting.drain(..count).collect::<Vec<_>>() {
-            match self.loaded_pool_plan(&pool) {
-                Ok(_) => package.push(pool),
+        let package: Vec<_> = self
+            .adoption
+            .take()
+            .into_iter()
+            .filter_map(|pool| match self.loaded_pool_plan(&pool) {
+                Ok(_) => Some(pool),
                 // Cancelled work has reported its end already.
-                Err(error) => drop(self.fail_scheduled_pool(&pool.work, error.into())),
-            }
-        }
+                Err(error) => {
+                    drop(self.fail_scheduled_pool(&pool.work, error.into()));
+                    None
+                }
+            })
+            .collect();
         if package.is_empty() {
             return;
         }
 
         let point = self.point;
-        let error = match self.adopt(&package).await {
-            Ok(()) => {
-                self.adoption.package_limit = self.adoption.package_limit.saturating_mul(2);
-                return;
-            }
-            Err(error) => AmmAttemptError::from(error),
-        };
-        let retry = error.is_transient() || error.superseded(self.point.chain_id()).is_some();
-        if let [pool] = package.as_slice()
-            && !retry
-        {
-            let _ = self.fail_scheduled_pool(&pool.work, error);
-            return;
+        match self.adopt(&package).await {
+            Ok(()) => self.adoption.succeeded(),
+            Err(error) => self.retry_package(package, error, point),
         }
-        self.adoption.package_limit = (package.len() / 2).max(1);
-        self.adoption.failed_at = Some(point);
-        for pool in package.into_iter().rev() {
-            self.adoption.waiting.push_front(pool);
+    }
+
+    /// Report why `package` did not join, and queue it again or give its pool up.
+    fn retry_package(
+        &mut self,
+        package: Vec<AmmLoadedPool>,
+        error: AmmRuntimeCommandError,
+        point: AmmStatePoint,
+    ) {
+        let class = match &error {
+            AmmRuntimeCommandError::Read(read) => Some(read.class),
+            _ => None,
+        };
+        let message = error.to_string();
+        let error = AmmAttemptError::from(error);
+        let superseded = error.superseded(self.point.chain_id()).is_some();
+        let failure = match class {
+            Some(class) => AmmAdoptionFailure::Read(class),
+            None if superseded || error.is_transient() => AmmAdoptionFailure::Passing,
+            None => AmmAdoptionFailure::Lasting,
+        };
+        if !superseded {
+            let pools = package.len();
+            let _ = self.publish_runtime_events(vec![AmmRuntimeEventKind::DeliveryFailed {
+                class,
+                message: message.clone(),
+                pools,
+            }]);
+        }
+
+        if let Some(pool) = self.adoption.failed(package, failure, point) {
+            let _ = self.fail_scheduled_pool(&pool.work, AmmAttemptError::Final(message));
         }
     }
 
@@ -332,15 +359,20 @@ impl AmmRuntimeActor {
                 )
                 .await
                 .map(|_| repairs)
+                .map_err(|error| (error, had_logs))
             }
-            Err(error) => Err(error),
+            // A rejected batch is rolled back whole; a reported one stays applied
+            Err(error) => {
+                let applied = matches!(error, AmmRuntimeCommandError::UntrustedBatch(_));
+                Err((error, applied))
+            }
         };
         let repairs = match result {
             Ok(repairs) => repairs,
-            Err(error) => {
+            Err((error, applied)) => {
                 self.restore_prepared_storage(&rollback);
                 // The journal keeps the logs it has seen, so they cannot be applied a second time.
-                if had_logs || !self.engine.reopen_pool_reservations(&reservations) {
+                if applied || !self.engine.reopen_pool_reservations(&reservations) {
                     self.mark_untrusted();
                 }
                 self.end_pause(pause).await;

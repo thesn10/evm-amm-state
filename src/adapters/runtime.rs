@@ -1606,6 +1606,15 @@ pub enum AmmRuntimeEventKind {
         /// Cancelled work attempt.
         work: RuntimeWorkId,
     },
+    /// Loaded pools or a block's logs could not be applied.
+    DeliveryFailed {
+        /// How the provider read failed; `None` when applying the data failed.
+        class: Option<AmmReadClass>,
+        /// Human-readable diagnostic message; it can name the endpoint URL.
+        message: String,
+        /// Pools of the failed package or block.
+        pools: usize,
+    },
     /// Work failed.
     WorkFailed {
         /// Failed work attempt.
@@ -1699,6 +1708,18 @@ pub enum AmmRuntimeEventKind {
     },
 }
 
+/// How a provider read failed, which decides how it is tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AmmReadClass {
+    /// Timeout, transport failure, HTTP 429 or 5xx: retried without limit.
+    Unanswered,
+    /// The request itself is invalid (`-32600` to `-32602`): a pool alone fails at once.
+    Rejected,
+    /// Any other error: a pool alone fails after a few attempts.
+    Errored,
+}
+
 /// Volume class of an observer event, which decides the streams that carry it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AmmRuntimeEventClass {
@@ -1713,6 +1734,7 @@ impl AmmRuntimeEventKind {
     pub const fn class(&self) -> AmmRuntimeEventClass {
         match self {
             Self::WorkFailed { .. }
+            | Self::DeliveryFailed { .. }
             | Self::Reorg { .. }
             | Self::Gap { .. }
             | Self::CoverageGap { .. }

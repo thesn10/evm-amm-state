@@ -183,9 +183,10 @@ where
                 let logs = tokio::time::timeout(limit, self.missed_logs(&epochs, &current, point))
                     .await
                     .unwrap_or_else(|_| {
-                        Err(AmmSubscriberDriverError::Provider(format!(
-                            "catch-up did not finish within {limit:?}"
-                        )))
+                        let message = format!("catch-up did not finish within {limit:?}");
+                        Err(AmmSubscriberDriverError::Provider(
+                            AmmReadError::unanswered(message),
+                        ))
                     });
                 logs.map(|logs| (epochs.clone(), logs))
                     .inspect_err(|_| self.abort_staged(&epochs))

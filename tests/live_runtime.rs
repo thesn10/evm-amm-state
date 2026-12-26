@@ -4460,10 +4460,9 @@ async fn canonical_work_is_not_starved_by_a_saturated_control_queue() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn partial_batch_failure_publishes_nothing_and_fences_future_mutation() -> Result<()> {
+async fn a_rejected_block_degrades_the_pools_of_its_emitters_in_one_commit() -> Result<()> {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let point = AmmStatePoint::post_block(1, 500, block_hash(500));
             let mut cache = setup_cache().await;
             align_cache(&mut cache, 500);
             let target = StateSlot::new(Address::repeat_byte(0x90), U256::from(1));
@@ -4477,6 +4476,13 @@ async fn partial_batch_failure_publishes_nothing_and_fences_future_mutation() ->
                 topic: first_topic,
                 target,
             });
+            let quiet_adapter = Arc::new(TestWriteAdapter {
+                protocol: "runtime-quiet",
+                emitter: Address::repeat_byte(0x95),
+                topic: first_topic,
+                target,
+            });
+            let quiet = custom_registration("runtime-quiet", Address::repeat_byte(4)).key;
             let conflict_adapter = Arc::new(TestWriteAdapter {
                 protocol: "runtime-conflicting-writes",
                 emitter: conflict_emitter,
@@ -4486,6 +4492,11 @@ async fn partial_batch_failure_publishes_nothing_and_fences_future_mutation() ->
             let mut registry = AdapterRegistry::new();
             registry.register_adapter(first_adapter)?;
             registry.register_adapter(conflict_adapter)?;
+            registry.register_adapter(quiet_adapter)?;
+            registry.register_pool(custom_registration(
+                "runtime-quiet",
+                Address::repeat_byte(4),
+            ))?;
             registry.register_pool(custom_registration(
                 "runtime-first-write",
                 Address::repeat_byte(1),
@@ -4506,7 +4517,7 @@ async fn partial_batch_failure_publishes_nothing_and_fences_future_mutation() ->
             )?;
             let mut critical = runtime.subscribe_changes().await?;
 
-            let error = runtime
+            runtime
                 .ingest_batch(canonical_log_batch(
                     501,
                     [
@@ -4514,39 +4525,34 @@ async fn partial_batch_failure_publishes_nothing_and_fences_future_mutation() ->
                         (conflict_emitter, conflict_topic, 1),
                     ],
                 ))
-                .await
-                .expect_err("the second record writes conflicting values");
-            assert!(matches!(
-                error,
-                evm_amm_state::adapters::AmmRuntimeCommandError::Sync(_)
-            ));
+                .await?;
+
+            // The first commit after the failure already excludes every affected pool
+            let commit = critical.next_commit().await.expect("block is published");
+            let snapshot = commit.snapshot();
+            assert_eq!(snapshot.point().block_number(), 501);
+            let status = |key: &PoolKey| {
+                let instance = snapshot.registry().pool_instance(key).expect("active pool");
+                snapshot
+                    .registry()
+                    .pool(instance)
+                    .map(|pool| pool.status)
+            };
+            let degraded = snapshot
+                .registry()
+                .pools()
+                .filter(|(key, _)| status(key) == Some(PoolStatus::Degraded))
+                .count();
+            assert_eq!(degraded, 3);
+            assert_eq!(status(&quiet), Some(PoolStatus::Ready));
             assert_eq!(
-                runtime.latest_snapshot().version(),
-                AmmStateVersion::initial()
-            );
-            assert_eq!(runtime.latest_snapshot().point(), point);
-            assert_eq!(
-                runtime
-                    .latest_snapshot()
+                snapshot
                     .cache()
                     .storage_value(target.address(), target.slot()),
-                None,
-                "the previously published immutable cache stays unchanged"
+                None
             );
-            assert_eq!(
-                runtime.latest_status().health(),
-                AmmRuntimeHealth::Untrusted
-            );
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(10), critical.next_commit())
-                    .await
-                    .is_err(),
-                "a partially failed batch must not reach the reliable stream"
-            );
-            assert!(matches!(
-                runtime.ingest_batch(empty_canonical_batch(502)).await,
-                Err(evm_amm_state::adapters::AmmRuntimeCommandError::Untrusted)
-            ));
+            assert_eq!(runtime.latest_status().health(), AmmRuntimeHealth::Degraded);
+            runtime.ingest_batch(empty_canonical_batch(502)).await?;
 
             runtime.shutdown().await?;
             Ok(())

@@ -63,6 +63,7 @@ impl AmmAttemptError {
             Self::Runtime(error) => matches!(
                 error,
                 AmmRuntimeCommandError::Subscriber(_)
+                    | AmmRuntimeCommandError::Read(_)
                     | AmmRuntimeCommandError::CanonicalBacklog
                     | AmmRuntimeCommandError::MissingPreparedState { .. }
             ),

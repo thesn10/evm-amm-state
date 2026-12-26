@@ -128,7 +128,7 @@ async fn wrong_hash_conflicts_and_out_of_filter_evidence_are_rejected() -> Resul
                     _ => {}
                 }
                 if failure == "provider" {
-                    asserter.push_failure_msg("private-provider-detail-must-not-escape");
+                    asserter.push_failure_msg("upstream detail");
                 } else {
                     asserter.push_success(&vec![transfer]);
                 }
@@ -138,7 +138,8 @@ async fn wrong_hash_conflicts_and_out_of_filter_evidence_are_rejected() -> Resul
                     .await
                     .expect_err(failure);
                 if failure == "provider" {
-                    assert!(!error.to_string().contains("private-provider-detail"));
+                    // Callers redact the text, which can name the endpoint
+                    assert!(error.to_string().contains("upstream detail"));
                 }
                 runtime.shutdown().await?;
             }

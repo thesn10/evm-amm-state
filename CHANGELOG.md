@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `AmmSubscriberDriverHandle::shutdown` returns once the runtime has let go of
+  the driver, so another one can be attached at once.
+- A failed provider read now says how it failed: `AmmSubscriberDriverError::Provider`
+  carries an `AmmReadError` (was a `String`) with an `AmmReadClass` and the
+  provider's text, which can name the endpoint URL, and subscriber operations
+  report it as `AmmRuntimeCommandError::Read`. A package of loaded pools that
+  cannot join is halved: unanswered reads (timeout, transport, 429, 5xx) are
+  retried without limit after 1 to 30 s, a rejected request (`-32600` to
+  `-32602`) fails a pool once it is alone, any other error after five attempts.
+  Every failure is reported as `AmmRuntimeEventKind::DeliveryFailed`.
+- A package or block whose logs cannot be applied no longer leaves the runtime
+  `Untrusted`: the pools wait and are tried again, and a block is committed
+  without its logs with every pool of their emitters `Degraded` until reloaded.
 - With `CanonicalLogSource::Reconcile` and no preconfirmations the subscriber
   driver subscribes block headers only and reads each block with one
   `eth_getLogs` for all emitters and the union of their first topics, matching

@@ -9,12 +9,14 @@ mod event_only;
 mod filters;
 #[cfg(feature = "ingress-timing")]
 pub mod observation;
+mod read_error;
 mod reconciliation;
 mod silence;
 #[cfg(feature = "uniswap-v3")]
 mod staking;
 pub(crate) use catch_up::AmmLoadedOwner;
 use catch_up::{DeliveryHold, PauseRequest};
+pub use read_error::AmmReadError;
 use silence::AmmHeadWatch;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -287,7 +289,7 @@ pub enum AmmSubscriberDriverError {
     /// An exact subscriber owner lifecycle operation failed.
     Owner(Box<SubscriberOwnerError>),
     /// A provider reconciliation request failed.
-    Provider(String),
+    Provider(AmmReadError),
     /// A required canonical block was unavailable.
     MissingBlock(u64),
     /// The node has this block, but the subscription did not announce a head.
@@ -638,8 +640,23 @@ impl AmmSubscriberDriverHandle {
     }
 
     /// Stop subscriber delivery. Runtime shutdown remains a separate operation.
+    ///
+    /// Returns once the runtime accepts another driver.
     pub async fn shutdown(&self) -> Result<(), AmmSubscriberDriverError> {
-        self.control.shutdown(true).await
+        self.control.shutdown(true).await?;
+
+        // The end is published only after the runtime let go of the driver
+        let mut state = self.state.clone();
+        let _ = state
+            .wait_for(|state| {
+                matches!(
+                    state,
+                    AmmSubscriberDriverState::Stopped | AmmSubscriberDriverState::Failed(_)
+                )
+            })
+            .await;
+
+        Ok(())
     }
 }
 
@@ -2190,7 +2207,9 @@ where
             let request = provider.get_block_by_hash(current.inner.parent_hash);
             let parent = reconciliation::within(self.read_limit(), "parent block", request)
                 .await?
-                .map_err(|error| AmmSubscriberDriverError::Provider(error.to_string()))?
+                .map_err(|error| {
+                    AmmSubscriberDriverError::Provider(AmmReadError::rpc("parent block", &error))
+                })?
                 .ok_or(AmmSubscriberDriverError::MissingBlock(parent_number))?;
             let parent = parent.header().clone();
             if parent.hash != current.inner.parent_hash {

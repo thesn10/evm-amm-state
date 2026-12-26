@@ -1,6 +1,7 @@
 //! Feature-gated asynchronous owner of canonical AMM cache state.
 
 mod adoption;
+mod adoption_queue;
 mod attempt;
 #[cfg(test)]
 mod canonical_logs;
@@ -784,6 +785,8 @@ pub enum AmmRuntimeCommandError {
     InterestRevisionExhausted,
     /// Subscriber ownership/delivery coordination failed.
     Subscriber(String),
+    /// A provider read behind a subscriber operation failed.
+    Read(super::AmmReadError),
     /// Subscriber reconciliation found a different canonical identity.
     SubscriberTargetMismatch {
         /// Requested block number.
@@ -929,6 +932,7 @@ impl fmt::Display for AmmRuntimeCommandError {
             Self::InterestRevisionExhausted => {
                 write!(f, "AMM subscriber interest revision is exhausted")
             }
+            Self::Read(error) => write!(f, "AMM subscriber read failed: {error}"),
             Self::Subscriber(message) => write!(f, "AMM subscriber transaction failed: {message}"),
             Self::SubscriberTargetMismatch {
                 expected_number,
@@ -1328,7 +1332,7 @@ impl AmmRuntime {
             interest_revision: 0,
             interest_revisions: interest_tx,
             subscriber: None,
-            adoption: adoption::AmmAdoptionQueue::default(),
+            adoption: adoption_queue::AmmAdoptionQueue::default(),
             cold_start_worker: None,
             scheduled_work: BTreeMap::new(),
             scheduled_discovery: BTreeMap::new(),
@@ -2541,7 +2545,7 @@ struct AmmRuntimeActor {
     interest_revision: u64,
     interest_revisions: watch::Sender<u64>,
     subscriber: Option<AmmSubscriberControl>,
-    adoption: adoption::AmmAdoptionQueue,
+    adoption: adoption_queue::AmmAdoptionQueue,
     cold_start_worker: Option<AmmColdStartWorkerControl>,
     scheduled_work: BTreeMap<RuntimeWorkId, AmmScheduledPoolWork>,
     scheduled_discovery: BTreeMap<RuntimeWorkId, AmmScheduledDiscoveryWork>,
@@ -2576,6 +2580,25 @@ enum AmmActorInput {
     Adopt,
     PauseForRepairs,
     RepairPauseExpired,
+    /// A retry wait ended; the next turn finds its adoption due.
+    RetryDue,
+}
+
+/// The pools a block leaves to reload because its logs were rejected, and why.
+#[derive(Default)]
+struct BlockReload {
+    pools: BTreeSet<super::PoolInstanceId>,
+    message: String,
+}
+
+impl BlockReload {
+    fn failure(&self) -> Option<AmmRuntimeEventKind> {
+        (!self.pools.is_empty()).then(|| AmmRuntimeEventKind::DeliveryFailed {
+            class: None,
+            message: self.message.clone(),
+            pools: self.pools.len(),
+        })
+    }
 }
 
 fn amm_event_refs(batch: &ReactiveInputBatch<Ethereum>) -> Vec<AmmEventRef> {
@@ -2661,6 +2684,7 @@ impl AmmRuntimeActor {
                     self.begin_repair_pause().await;
                 }
                 AmmActorInput::RepairPauseExpired => self.end_repair_pause().await,
+                AmmActorInput::RetryDue => {}
             }
             self.finish_repair_pause().await;
         }
@@ -2682,6 +2706,13 @@ impl AmmRuntimeActor {
         let repair = self.repair_pause_is_due();
         let adopt = self.adoption_is_due();
         let deadline = self.repair_pause.deadline();
+        let retry_at = self.adoption.deadline();
+        let waited = async {
+            match retry_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let expired = async {
             match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
@@ -2697,6 +2728,7 @@ impl AmmRuntimeActor {
                 command = self.canonical.recv(), if canonical_open => AmmActorInput::Canonical(command),
                 () = std::future::ready(()), if repair => AmmActorInput::PauseForRepairs,
                 () = std::future::ready(()), if adopt => AmmActorInput::Adopt,
+                () = waited => AmmActorInput::RetryDue,
             }
         } else {
             tokio::select! {
@@ -2707,6 +2739,7 @@ impl AmmRuntimeActor {
                 command = self.commands.recv(), if controls_open => AmmActorInput::Control(command.map(Box::new)),
                 () = std::future::ready(()), if repair => AmmActorInput::PauseForRepairs,
                 () = std::future::ready(()), if adopt => AmmActorInput::Adopt,
+                () = waited => AmmActorInput::RetryDue,
             }
         }
     }
@@ -6915,17 +6948,16 @@ impl AmmRuntimeActor {
                 log_index: None,
             },
         ));
+        let emitters = log_emitters(&records);
+        let header_record = complete_records[0].clone();
         complete_records.extend(records.into_records());
-        let report = match self.engine.ingest_batch_deferred_repairs(
+        let (report, reload) = match self.engine.ingest_batch_deferred_repairs(
             &mut self.cache,
             ReactiveInputBatch::new(complete_records),
             &event_free_reorg,
         ) {
-            Ok(report) => report,
-            Err(error) => {
-                self.mark_untrusted();
-                return Err(error.into());
-            }
+            Ok(report) => (report, BlockReload::default()),
+            Err(error) => self.ingest_header_alone(header_record, emitters, error)?,
         };
         if let Some(message) = report.reactive.reports.iter().find_map(|report| {
             if let ReactiveReport::Error(error) = report.as_ref() {
@@ -7030,6 +7062,7 @@ impl AmmRuntimeActor {
                 .with_decode_diagnostics(report.decode_diagnostics()),
             );
             let registry_changed = report.requires_full_refresh
+                || !reload.pools.is_empty()
                 || !report.degraded_pools.is_empty()
                 || !report.recovered_pools.is_empty();
             let registry_snapshot = if registry_changed {
@@ -7052,6 +7085,7 @@ impl AmmRuntimeActor {
                     to: next_health,
                 });
             }
+            observer_events.extend(reload.failure());
             observer_events.push(AmmRuntimeEventKind::StateCommitted {
                 version: next_version,
                 point: next_point,
@@ -7088,7 +7122,8 @@ impl AmmRuntimeActor {
         if dropped_hashes.is_empty() && !published.requires_full_refresh() {
             let changed = published.pool_changes().iter().map(|change| change.pool());
             let repaired = pending_repairs.iter().map(|repair| repair.pool());
-            self.supersede_reads(Some(&changed.chain(repaired).cloned().collect()));
+            let affected = changed.chain(repaired).chain(&reload.pools);
+            self.supersede_reads(Some(&affected.cloned().collect()));
         } else {
             self.supersede_reads(None);
         }
@@ -7140,6 +7175,13 @@ impl AmmRuntimeActor {
             self.retain_factory_candidate(candidate);
         }
         self.drain_factory_candidates();
+        for pool in reload.pools {
+            let repair = RepairAction::ColdStart {
+                pool: pool.key().clone(),
+                policy: super::ColdStartPolicy::Eager,
+            };
+            self.retain_followup_intent(pool, AmmPendingFollowUpIntent::Repair(repair));
+        }
         for repair in pending_repairs {
             self.retain_followup_intent(
                 repair.pool().clone(),
@@ -7187,6 +7229,54 @@ impl AmmRuntimeActor {
         }
         self.drain_followup_intents();
         Ok(published)
+    }
+
+    /// Take a block whose logs the engine rejected, with every pool of their emitters degraded.
+    fn ingest_header_alone(
+        &mut self,
+        header: evm_fork_cache::reactive::ReactiveInputRecord<Ethereum>,
+        emitters: BTreeSet<alloy_primitives::Address>,
+        error: AmmSyncError,
+    ) -> Result<
+        (
+            crate::adapters::sync_manager::AmmSyncBatchReport,
+            BlockReload,
+        ),
+        AmmRuntimeCommandError,
+    > {
+        let ownership = self.engine.ownership();
+        let pools: BTreeSet<_> = emitters
+            .iter()
+            .flat_map(|emitter| {
+                let emitting = ownership.pools_for_emitter(*emitter);
+                emitting
+                    .into_iter()
+                    .chain(ownership.pools_for_address(*emitter))
+            })
+            .collect();
+        if pools.is_empty() {
+            self.mark_untrusted();
+            return Err(error.into());
+        }
+
+        let keys: Vec<_> = pools.iter().map(|pool| pool.key().clone()).collect();
+        self.engine.require_pool_reload(&keys);
+        let report = self.engine.ingest_batch_deferred_repairs(
+            &mut self.cache,
+            ReactiveInputBatch::new(vec![header]),
+            &[],
+        );
+
+        match report {
+            Ok(report) => {
+                let message = error.to_string();
+                Ok((report, BlockReload { pools, message }))
+            }
+            Err(error) => {
+                self.mark_untrusted();
+                Err(error.into())
+            }
+        }
     }
 
     fn publish_commit_status(
@@ -7360,6 +7450,18 @@ fn committed_change_kind(kind: AmmSyncPoolChangeKind) -> AmmPoolChangeKind {
         }
         AmmSyncPoolChangeKind::Recovered => AmmPoolChangeKind::Recovered,
     }
+}
+
+/// The contracts whose logs `batch` holds.
+fn log_emitters(batch: &ReactiveInputBatch<Ethereum>) -> BTreeSet<alloy_primitives::Address> {
+    batch
+        .records()
+        .iter()
+        .filter_map(|record| match &record.input {
+            ReactiveInput::Log(log) => Some(log.address()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn committed_incident(chain_id: u64, incident: &AmmSyncIncident) -> AmmStateIncident {

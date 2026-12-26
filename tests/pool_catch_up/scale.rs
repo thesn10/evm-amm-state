@@ -286,7 +286,6 @@ async fn pools_join_beyond_the_topic_limit_of_the_node() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "red: a pool the node always rejects is retried forever at the front of the queue"]
 async fn a_pool_the_node_rejects_fails_and_lets_the_others_join() -> Result<()> {
     const REJECTED: u64 = 1;
     tokio::task::LocalSet::new()
@@ -296,6 +295,8 @@ async fn a_pool_the_node_rejects_fails_and_lets_the_others_join() -> Result<()> 
             subscribe(&runtime, &chain).await?;
             queue(&runtime, 0..1).await?;
             usable(&runtime, 1).await;
+            let mut events = runtime.subscribe_events();
+            chain.refuse_with(-32602);
 
             let id = id_of(&indexed_pool(REJECTED)).to_string();
             chain.on_request(move |chain, method| {
@@ -315,9 +316,20 @@ async fn a_pool_the_node_rejects_fails_and_lets_the_others_join() -> Result<()> 
             mine_until(&runtime, &chain, 20, settled).await?;
             let joined = count(&runtime, is_usable);
             let failed = count(&runtime, |state| *state == PoolRuntimeState::Failed);
-            runtime.shutdown().await?;
-
             assert_eq!((joined, failed), (4, 1));
+            let (class, pools) = delivery_failures(&mut events).await.pop().unwrap();
+            assert_eq!((class, pools), (Some(AmmReadClass::Rejected), 1));
+
+            // Asking again for the same pools takes the failed one back
+            chain.on_request(|_, _| Ok(()));
+            let options = AmmColdStartOptions::default().with_skip_existing(true);
+            let pools = (0..5).map(indexed_pool).collect();
+            let queued = runtime.queue_cold_start(pools, options).await?;
+            assert_eq!(queued.len(), 1);
+            mine_until(&runtime, &chain, 8, || count(&runtime, is_usable) == 5).await?;
+            assert_eq!(count(&runtime, is_usable), 5);
+            assert_eq!(runtime.latest_status().failures().count(), 0);
+            runtime.shutdown().await?;
             Ok(())
         })
         .await

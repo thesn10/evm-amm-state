@@ -36,8 +36,11 @@ where
             })
             .await?;
             for (filter, result) in [(transfer, transfers), (collect, collects)] {
-                let fetched = result.map_err(|_| {
-                    AmmSubscriberDriverError::Provider("staking evidence RPC failed".to_owned())
+                let fetched = result.map_err(|error| {
+                    AmmSubscriberDriverError::Provider(AmmReadError::rpc(
+                        "staking evidence",
+                        &error,
+                    ))
                 })?;
                 AmmSubscriberDriverCounters::add(
                     &self.stats.reconciliation_logs_fetched,
@@ -94,7 +97,9 @@ async fn evidence_deadline<F: std::future::Future>(
     tokio::time::timeout_at(deadline, future)
         .await
         .map_err(|_| {
-            AmmSubscriberDriverError::Provider("staking evidence deadline exceeded".to_owned())
+            AmmSubscriberDriverError::Provider(AmmReadError::unanswered(
+                "staking evidence deadline exceeded",
+            ))
         })
 }
 

@@ -25,12 +25,12 @@ use alloy_primitives::{Address, Log, LogData, U256, keccak256};
 use anyhow::Result;
 use chain::{Chain, GENESIS, Tx};
 use evm_amm_state::adapters::{
-    AdapterRegistry, AmmCanonicalBatch, AmmColdStartOptions, AmmColdStartWorkerConfig, AmmRuntime,
-    AmmRuntimeBaseline, AmmRuntimeConfig, AmmRuntimeEventKind, AmmRuntimeHandle,
-    AmmRuntimeStatusSnapshot, AmmSubscriberDriverConfig, AmmSubscriberDriverHandle,
-    ConcentratedLiquidityAdapter, PoolKey, PoolRegistration, PoolRuntimeState, PoolStatus,
-    ProtocolMetadata, RuntimeOwnerId, UniswapV2Adapter, UniswapV2Metadata,
-    uniswap_v2_pair_code_seed,
+    AdapterRegistry, AmmCanonicalBatch, AmmColdStartOptions, AmmColdStartWorkerConfig, AmmObserver,
+    AmmReadClass, AmmRuntime, AmmRuntimeBaseline, AmmRuntimeConfig, AmmRuntimeEventKind,
+    AmmRuntimeHandle, AmmRuntimeStatusSnapshot, AmmSubscriberDriverConfig,
+    AmmSubscriberDriverHandle, ConcentratedLiquidityAdapter, PoolKey, PoolRegistration,
+    PoolRuntimeState, PoolStatus, ProtocolMetadata, RuntimeOwnerId, UniswapV2Adapter,
+    UniswapV2Metadata, uniswap_v2_pair_code_seed,
 };
 use evm_amm_state::alloy_network::{AnyNetwork, Ethereum};
 use evm_amm_state::revm::state::{AccountInfo, Bytecode};
@@ -136,6 +136,18 @@ async fn follow(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<()> {
         runtime.latest_status().health()
     );
     Ok(())
+}
+
+/// Class and package size of every delivery failure reported so far.
+async fn delivery_failures(events: &mut AmmObserver) -> Vec<(Option<AmmReadClass>, usize)> {
+    let mut failures = Vec::new();
+    let quiet = Duration::from_millis(50);
+    while let Ok(Ok(event)) = tokio::time::timeout(quiet, events.next_event()).await {
+        if let AmmRuntimeEventKind::DeliveryFailed { class, pools, .. } = event.kind() {
+            failures.push((*class, *pools));
+        }
+    }
+    failures
 }
 
 /// The first status `accepted` agrees with.

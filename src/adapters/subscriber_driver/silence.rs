@@ -55,7 +55,9 @@ where
             self.subscriber.provider().get_block_number(),
         )
         .await?
-        .map_err(|error| AmmSubscriberDriverError::Provider(error.to_string()))?;
+        .map_err(|error| {
+            AmmSubscriberDriverError::Provider(AmmReadError::rpc("latest block number", &error))
+        })?;
         let delivered = self.runtime.latest_snapshot().point().block_number();
         let received = self.pending_headers.keys().next_back().copied();
 

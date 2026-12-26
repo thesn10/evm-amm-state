@@ -25,7 +25,8 @@ pub(super) async fn within<F: std::future::IntoFuture>(
     future: F,
 ) -> Result<F::Output, AmmSubscriberDriverError> {
     tokio::time::timeout(limit, future).await.map_err(|_| {
-        AmmSubscriberDriverError::Provider(format!("{read} did not answer within {limit:?}"))
+        let message = format!("{read} did not answer within {limit:?}");
+        AmmSubscriberDriverError::Provider(AmmReadError::unanswered(message))
     })
 }
 
@@ -58,8 +59,9 @@ pub(super) async fn fetch_block_logs<P: Provider<Ethereum> + Clone>(
         .buffered(4);
     let mut logs = BTreeMap::new();
     while let Some(result) = reads.next().await {
-        let fetched = result?.map_err(|_| {
-            AmmSubscriberDriverError::Provider("canonical log reconciliation RPC failed".to_owned())
+        let fetched = result?.map_err(|error| {
+            let error = AmmReadError::rpc("canonical log reconciliation", &error);
+            AmmSubscriberDriverError::Provider(error)
         })?;
         AmmSubscriberDriverCounters::add(&stats.reconciliation_logs_fetched, fetched.len() as u64);
         for log in fetched {
