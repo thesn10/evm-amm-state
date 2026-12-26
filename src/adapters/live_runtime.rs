@@ -4222,7 +4222,12 @@ impl AmmRuntimeActor {
         }
 
         self.next_work_id = next_work_id;
-        self.forget_ended_attempts(&keys);
+        self.forget_ended_attempts(
+            &accepted
+                .iter()
+                .map(|(_, registration, ..)| registration.key.clone())
+                .collect(),
+        );
         let progress = AmmWorkProgress::new(AmmWorkKind::ColdStart, 0, None)
             .expect("zero with an unknown total is valid progress");
         let mut scheduled = Vec::with_capacity(accepted.len());

@@ -212,6 +212,32 @@ async fn a_waiting_pool_loads_at_the_block_current_when_it_starts() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_loading_pool_survives_a_second_request() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let (first, second) = (v2_pool(&chain, 0x31), v2_pool(&chain, 0x32));
+            let runtime = runtime(&chain, 1).await?;
+            let options = AmmColdStartOptions::default().with_skip_existing(true);
+            chain.hold("eth_call");
+            runtime
+                .queue_cold_start(vec![first.clone()], options)
+                .await?;
+            chain.wait_for_requests("eth_call", 1).await;
+            let queued = runtime
+                .queue_cold_start(vec![first, second], options)
+                .await?;
+            assert_eq!(queued.len(), 1);
+            chain.release("eth_call");
+            let status = usable(&runtime, 2).await;
+            assert_eq!(status.failures().count(), 0);
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_started_pool_finishes_before_new_pools_of_its_class() -> Result<()> {
     tokio::task::LocalSet::new()
         .run_until(async {
