@@ -181,6 +181,29 @@ fn states(status: &AmmRuntimeStatusSnapshot) -> Vec<PoolRuntimeState> {
         .collect()
 }
 
+fn count(runtime: &AmmRuntimeHandle, accepted: impl Fn(&PoolRuntimeState) -> bool) -> usize {
+    let states = states(&runtime.latest_status());
+    states.iter().filter(|state| accepted(state)).count()
+}
+
+/// Mine up to `blocks` empty blocks until `done`.
+async fn mine_until(
+    runtime: &AmmRuntimeHandle,
+    chain: &Chain,
+    blocks: usize,
+    done: impl Fn() -> bool,
+) -> Result<()> {
+    for _ in 0..blocks {
+        if done() {
+            break;
+        }
+        chain.mine(&[]);
+        follow(runtime, chain).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 async fn ingest_empty(runtime: &AmmRuntimeHandle, chain: &Chain) -> Result<()> {
     let batch = AmmCanonicalBatch::from_verified_block(
         1,
@@ -714,7 +737,10 @@ async fn a_reorg_during_or_after_catch_up_leaves_canonical_state() -> Result<()>
                 chain.mine(&[sync(0x31, amount)]);
                 follow(&runtime, &chain).await?;
             }
+            // A repair that read a replaced block is tried again at the next one
+            mine_until(&runtime, &chain, 20, || count(&runtime, is_usable) == 1).await?;
             usable(&runtime, 1).await;
+            follow(&runtime, &chain).await?;
             assert_same_as_fresh(&runtime, &chain, pool).await?;
             runtime.shutdown().await?;
             Ok(())

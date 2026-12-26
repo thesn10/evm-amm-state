@@ -701,6 +701,8 @@ pub struct AmmSyncEngine {
     generations: RuntimeGenerationLedger,
     reservations: BTreeMap<PoolKey, PoolInstanceId>,
     lifecycles: RuntimeLifecycleMap,
+    /// Generations a subscriber delivers to; a `Ready` one of them is `Live`.
+    delivered: BTreeSet<PoolInstanceId>,
     config: ReactiveConfig,
     /// Explicitly evicted pool generations whose effects still occur in the
     /// bounded upstream rollback journal. The fence re-applies ownership-aware
@@ -742,6 +744,7 @@ impl AmmSyncEngine {
             generations,
             reservations: BTreeMap::new(),
             lifecycles,
+            delivered: BTreeSet::new(),
             config,
             eviction_fences: Vec::new(),
             degraded_targets: HashMap::new(),
@@ -859,7 +862,9 @@ impl AmmSyncEngine {
     /// This is the subscriber-to-engine half of the `Searchable -> Live`
     /// transition. The complete batch is prevalidated before any lifecycle is
     /// changed, stale generations are rejected, and repeated acknowledgement
-    /// of an already-live generation is idempotent.
+    /// of an already-live generation is idempotent. A generation that is not
+    /// searchable, such as one under repair, keeps its state and turns live
+    /// once it is ready.
     pub fn acknowledge_live_delivery(
         &mut self,
         pools: &[PoolInstanceId],
@@ -874,12 +879,12 @@ impl AmmSyncEngine {
             }
             match self.lifecycles.pool(pool) {
                 Some(PoolRuntimeState::Searchable) => transitions.push(pool.clone()),
-                Some(PoolRuntimeState::Live) => {}
-                Some(_) => {
+                Some(PoolRuntimeState::Removing | PoolRuntimeState::Removed) => {
                     return Err(AmmSyncError::LifecycleInvariant(
-                        "subscriber acknowledged a pool that was not searchable",
+                        "subscriber acknowledged a removed pool",
                     ));
                 }
+                Some(_) => {}
                 None => {
                     return Err(AmmSyncError::LifecycleInvariant(
                         "subscriber acknowledged a pool absent from lifecycle state",
@@ -891,7 +896,17 @@ impl AmmSyncEngine {
             self.lifecycles
                 .set_pool(pool.clone(), PoolRuntimeState::Live);
         }
+        self.delivered.extend(pools);
         Ok(transitions)
+    }
+
+    /// The state of a `Ready` generation, which delivery decides.
+    fn ready_state(&self, instance: &PoolInstanceId) -> PoolRuntimeState {
+        if self.delivered.contains(instance) {
+            PoolRuntimeState::Live
+        } else {
+            PoolRuntimeState::Searchable
+        }
     }
 
     /// Current reactive runtime.
@@ -1437,8 +1452,8 @@ impl AmmSyncEngine {
             _ => {}
         }
         if self.lifecycles.pool(&instance) != Some(PoolRuntimeState::Live) {
-            self.lifecycles
-                .set_pool(instance.clone(), PoolRuntimeState::Searchable);
+            let ready = self.ready_state(&instance);
+            self.lifecycles.set_pool(instance.clone(), ready);
         }
 
         Ok(AmmPoolRefreshReport {
@@ -1928,6 +1943,7 @@ impl AmmSyncEngine {
             }
             self.routing.unregister_pool(pool.instance.key());
             self.degraded_targets.remove(pool.instance.key());
+            self.delivered.remove(&pool.instance);
             self.lifecycles
                 .set_pool(pool.instance.clone(), PoolRuntimeState::Removed);
             removed_pools.push(AmmRemovedPool {
@@ -2483,8 +2499,11 @@ impl AmmSyncEngine {
             "active pool status must exist in the routing registry"
         );
         if let Some(instance) = self.ownership.active_pool(key).cloned() {
-            self.lifecycles
-                .set_pool(instance, pool_runtime_state(status));
+            let state = match pool_runtime_state(status) {
+                PoolRuntimeState::Searchable => self.ready_state(&instance),
+                state => state,
+            };
+            self.lifecycles.set_pool(instance, state);
         }
         debug_assert_eq!(registration.status, status);
         true

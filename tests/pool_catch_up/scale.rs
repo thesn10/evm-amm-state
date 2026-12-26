@@ -197,29 +197,6 @@ async fn queue(runtime: &AmmRuntimeHandle, pools: Range<u64>) -> Result<()> {
     Ok(())
 }
 
-fn count(runtime: &AmmRuntimeHandle, accepted: impl Fn(&PoolRuntimeState) -> bool) -> usize {
-    let states = states(&runtime.latest_status());
-    states.iter().filter(|state| accepted(state)).count()
-}
-
-/// Mine up to `blocks` empty blocks until `done`.
-async fn mine_until(
-    runtime: &AmmRuntimeHandle,
-    chain: &Chain,
-    blocks: usize,
-    done: impl Fn() -> bool,
-) -> Result<()> {
-    for _ in 0..blocks {
-        if done() {
-            break;
-        }
-        chain.mine(&[]);
-        follow(runtime, chain).await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn pools_of_one_contract_share_the_log_request_of_a_block() -> Result<()> {
     const POOLS: u64 = 40;

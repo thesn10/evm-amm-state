@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `AmmSubscriberDriverHandle::shutdown` returns once the runtime has let go of
   the driver, so another one can be attached at once.
+- A subscriber can be attached while pools are under repair; this left the
+  runtime `Untrusted` before. A pool that a subscriber delivers to is `Live`
+  once it is ready, also after a repair (it stayed `Searchable`).
 - A failed provider read now says how it failed: `AmmSubscriberDriverError::Provider`
   carries an `AmmReadError` (was a `String`) with an `AmmReadClass` and the
   provider's text, which can name the endpoint URL, and subscriber operations

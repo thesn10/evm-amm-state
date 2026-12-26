@@ -169,6 +169,96 @@ async fn a_pool_waits_for_a_node_that_does_not_answer() -> Result<()> {
         .await
 }
 
+const READS: [&str; 2] = ["eth_call", "eth_getStorageAt"];
+
+/// When the reads of a repair are answered, seen from the reconnect.
+#[derive(Clone, Copy, Debug)]
+enum RepairEnds {
+    After,
+    During,
+    Before,
+}
+
+/// A reconnect finds one pool repairing and one loading, as it mostly will on mainnet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_subscriber_joins_while_pools_repair_and_load() -> Result<()> {
+    use RepairEnds::{After, Before, During};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let chain = Chain::new();
+            let healthy = v2_pool(&chain, 0x31);
+            let repaired = watched::pool(&chain, watched::WATCHED, 0x32);
+            let runtime = runtime(&chain, 3).await?;
+            let mut driver = subscribe(&runtime, &chain).await?;
+            runtime
+                .queue_cold_start(
+                    vec![healthy.clone(), repaired.clone()],
+                    AmmColdStartOptions::default(),
+                )
+                .await?;
+            usable(&runtime, 2).await;
+
+            let rounds = [After, During, Before];
+            for (round, ends) in (0u8..).zip(rounds) {
+                let value = 70 + u64::from(round);
+                let loading = v2_pool(&chain, 0x40 + round);
+                READS.iter().for_each(|method| chain.hold(method));
+                chain.mine(&[watched::change(Address::repeat_byte(0x32), value)]);
+                follow(&runtime, &chain).await?;
+                runtime
+                    .queue_cold_start(vec![loading], AmmColdStartOptions::default())
+                    .await?;
+                fail_delivery(&chain, &driver).await?;
+
+                let release = || READS.iter().for_each(|method| chain.release(method));
+                driver = match ends {
+                    After => {
+                        let driver = subscribe(&runtime, &chain).await?;
+                        // Delivery is back, the repairing pool is not Live yet
+                        chain.mine(&[sync(0x31, value)]);
+                        follow(&runtime, &chain).await?;
+                        assert_eq!(live(&runtime), usize::from(round) + 1, "{ends:?}");
+                        release();
+                        driver
+                    }
+                    During => {
+                        let attached = subscribe(&runtime, &chain);
+                        release();
+                        attached.await?
+                    }
+                    Before => {
+                        release();
+                        usable(&runtime, 3 + usize::from(round)).await;
+                        subscribe(&runtime, &chain).await?
+                    }
+                };
+
+                chain.mine(&[]);
+                follow(&runtime, &chain).await?;
+                let pools = 3 + usize::from(round);
+                status_where(&runtime, |status| {
+                    states(status) == vec![PoolRuntimeState::Live; pools]
+                })
+                .await;
+                assert_eq!(
+                    runtime.latest_status().health(),
+                    AmmRuntimeHealth::Healthy,
+                    "{ends:?}"
+                );
+                assert_same_as_fresh(&runtime, &chain, repaired.clone()).await?;
+                assert_same_as_fresh(&runtime, &chain, healthy.clone()).await?;
+            }
+            driver.shutdown().await?;
+            runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+fn live(runtime: &AmmRuntimeHandle) -> usize {
+    count(runtime, |state| *state == PoolRuntimeState::Live)
+}
+
 /// Blocks announced into a closed connection arrive with their logs once alloy has reconnected.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_connection_loses_no_log() -> Result<()> {
