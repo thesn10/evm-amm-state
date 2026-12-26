@@ -17,6 +17,13 @@ impl AmmLoadedOwner {
     pub(crate) const fn new(plan: AmmSubscriberOwnerPlan, loaded: AmmStatePoint) -> Self {
         Self { plan, loaded }
     }
+
+    fn expects(&self, log: &RpcLog) -> bool {
+        self.plan
+            .interests()
+            .iter()
+            .any(|interest| matches!(interest, ReactiveInterest::Logs(logs) if logs.matches(log)))
+    }
 }
 
 /// Owners staged at `point`, with delivery paused until the transaction ends.
@@ -191,13 +198,23 @@ where
                     .await?;
                 logs
             };
-            let audience: Vec<_> = behind(&block)
-                .map(|owner| owner.plan.owner().clone())
-                .collect();
             deliveries.extend(logs.into_values().map(|log| {
+                let (interested, others): (Vec<_>, Vec<_>) =
+                    behind(&block).partition(|owner| owner.expects(&log));
+                // Evidence for another log matches no interest of its own.
+                let audience = if interested.is_empty() {
+                    others
+                } else {
+                    interested
+                };
                 ReactiveInputDelivery::new(
                     fetched_log_record(point.chain_id(), block, log),
-                    DeliveryAudience::Owners(audience.clone()),
+                    DeliveryAudience::Owners(
+                        audience
+                            .into_iter()
+                            .map(|owner| owner.plan.owner().clone())
+                            .collect(),
+                    ),
                     DeliveryScope::OwnerCatchup,
                 )
             }));

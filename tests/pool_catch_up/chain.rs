@@ -1,4 +1,5 @@
 //! An in-process pubsub node: canonical blocks with real EVM state, served over Alloy's transport boundary.
+// Every test target that includes this file uses another part of it.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

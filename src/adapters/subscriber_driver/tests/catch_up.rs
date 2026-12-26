@@ -1,7 +1,6 @@
 #[path = "../../../../tests/pool_catch_up/chain.rs"]
 mod chain;
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::{Address, B256, LogData};
@@ -9,7 +8,8 @@ use chain::{Chain, GENESIS, Tx};
 use evm_fork_cache::cache::EvmCache;
 
 use super::*;
-use crate::adapters::subscriber_driver::{AmmLoadedOwner, AmmSubscriberCatchUp};
+use crate::adapters::subscriber_driver::AmmLoadedOwner;
+use crate::adapters::subscriber_driver::catch_up::AmmSubscriberCatchUp;
 use crate::adapters::{AmmStatePoint, AmmSubscriberDriverHandle};
 
 const TOPIC: B256 = B256::repeat_byte(0xc4);
@@ -43,8 +43,8 @@ fn owner_id(id: u8) -> evm_fork_cache::reactive::HandlerId {
     evm_fork_cache::reactive::HandlerId::new(format!("owner-{id}"))
 }
 
-/// The owners of the block and log index of every missed log.
-fn missed(catch_up: &AmmSubscriberCatchUp) -> BTreeMap<u64, Vec<String>> {
+/// Block and owners of every missed log.
+fn missed(catch_up: &AmmSubscriberCatchUp) -> Vec<(u64, Vec<String>)> {
     catch_up
         .logs
         .records()
@@ -126,12 +126,12 @@ async fn owners_receive_every_log_after_their_own_block_exactly_once() -> Result
             assert_eq!(catch_up.point.block_hash(), last.hash);
             assert_eq!(
                 missed(&catch_up),
-                BTreeMap::from([
+                [
                     (501, vec!["owner-1".to_owned()]),
-                    (502, vec!["owner-1".to_owned(), "owner-2".to_owned()]),
-                ])
+                    (502, vec!["owner-1".to_owned()]),
+                    (502, vec!["owner-2".to_owned()]),
+                ]
             );
-            assert_eq!(catch_up.logs.records().len(), 3);
 
             // Mined while delivery is paused: belongs to the live stream alone.
             chain.mine(&[emit(1)]);
@@ -239,6 +239,48 @@ async fn a_block_announced_before_the_new_log_stream_is_not_taken_as_empty() -> 
             follow(&runtime, &chain).await?;
             assert_eq!(delivered(driver.stats()), 3);
             runtime.shutdown().await?;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_arriving_while_its_owner_is_staged_belongs_to_the_next_block() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for source in [
+                CanonicalLogSource::Reconcile,
+                CanonicalLogSource::Subscription {
+                    grace: Duration::from_secs(1),
+                },
+            ] {
+                let chain = Chain::new();
+                let (runtime, driver) = attach(&chain, source).await?;
+                let genesis = chain.head();
+                let request = "eth_getBlockByNumber";
+                let requested = chain.requests(request).len();
+                chain.hold(request);
+                let (catch_up, ()) = tokio::join!(
+                    driver.control.begin_catch_up(vec![owner(1, &genesis)]),
+                    async {
+                        chain.wait_for_requests(request, requested + 1).await;
+                        chain.mine(&[emit(1)]);
+                        // The log has to reach the subscriber before the answer does.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        chain.release(request);
+                    }
+                );
+                let catch_up = catch_up?;
+                assert_eq!(catch_up.point.block_hash(), genesis.hash);
+                driver
+                    .control
+                    .commit(catch_up.transaction, 0, catch_up.point)
+                    .await?;
+                chain.mine(&[emit(1)]);
+                follow(&runtime, &chain).await?;
+                assert_eq!(delivered(driver.stats()), 2);
+                runtime.shutdown().await?;
+            }
             Ok(())
         })
         .await

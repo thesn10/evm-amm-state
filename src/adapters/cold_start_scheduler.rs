@@ -710,7 +710,9 @@ async fn commit_prepared(
     admission.release();
     let committed = match target {
         AmmColdStartTarget::PendingRegistration => runtime.commit_scheduled_pool(prepared).await,
-        AmmColdStartTarget::ActiveRefresh => runtime.commit_scheduled_refresh(prepared).await,
+        AmmColdStartTarget::ActiveRefresh => {
+            runtime.commit_scheduled_refresh(prepared).await.map(drop)
+        }
     };
     if let Err(error) = committed {
         fail_job(runtime, work, error).await;

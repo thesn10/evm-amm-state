@@ -1,5 +1,6 @@
 //! Feature-gated asynchronous owner of canonical AMM cache state.
 
+mod adoption;
 mod attempt;
 #[cfg(test)]
 mod canonical_logs;
@@ -1325,6 +1326,7 @@ impl AmmRuntime {
             interest_revision: 0,
             interest_revisions: interest_tx,
             subscriber: None,
+            adoption: adoption::AmmAdoptionQueue::default(),
             cold_start_worker: None,
             scheduled_work: BTreeMap::new(),
             scheduled_discovery: BTreeMap::new(),
@@ -2010,7 +2012,7 @@ impl AmmRuntimeHandle {
     pub(crate) async fn commit_scheduled_pool(
         &self,
         prepared: AmmPreparedPoolState,
-    ) -> Result<Arc<AmmChangeSet>, AmmRuntimeCommandError> {
+    ) -> Result<(), AmmRuntimeCommandError> {
         let (response, result) = oneshot::channel();
         self.commands
             .send(AmmRuntimeCommand::CommitScheduledPool { prepared, response })
@@ -2284,7 +2286,7 @@ enum AmmRuntimeCommand {
     },
     CommitScheduledPool {
         prepared: AmmPreparedPoolState,
-        response: oneshot::Sender<Result<Arc<AmmChangeSet>, AmmRuntimeCommandError>>,
+        response: oneshot::Sender<Result<(), AmmRuntimeCommandError>>,
     },
     CommitScheduledDiscovery {
         work: RuntimeWorkId,
@@ -2389,24 +2391,6 @@ struct AmmScheduledFollowUpWork {
     queued: bool,
 }
 
-#[derive(Clone, Copy)]
-struct AmmPreparedInstallPolicy<'a> {
-    require_artifact: bool,
-    allowed_missing_slots: &'a BTreeSet<(alloy_primitives::Address, alloy_primitives::U256)>,
-}
-
-impl<'a> AmmPreparedInstallPolicy<'a> {
-    const fn new(
-        require_artifact: bool,
-        allowed_missing_slots: &'a BTreeSet<(alloy_primitives::Address, alloy_primitives::U256)>,
-    ) -> Self {
-        Self {
-            require_artifact,
-            allowed_missing_slots,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct AmmActiveFactoryWatcher {
     ownership: DiscoveryOwnership,
@@ -2497,6 +2481,23 @@ enum AmmPendingFollowUpIntent {
     Deferred(Vec<DeferredWork>),
 }
 
+/// The repair that also does the deferred reads it overtakes.
+fn include_deferred(deferred: &[DeferredWork], repair: RepairAction) -> RepairAction {
+    deferred
+        .iter()
+        .filter_map(|work| match work {
+            DeferredWork::VerifySlots(slots) => Some(RepairAction::VerifySlots(slots.clone())),
+            DeferredWork::Repair(action) => Some(action.clone()),
+            DeferredWork::ColdStart { pool, policy } => Some(RepairAction::ColdStart {
+                pool: pool.clone(),
+                policy: *policy,
+            }),
+            DeferredWork::Custom(_) => None,
+        })
+        .fold(RepairAction::None, RepairAction::combine)
+        .combine(repair)
+}
+
 struct AmmCanonicalCommand {
     batch: Box<AmmCanonicalBatch>,
     origin: AmmCanonicalOrigin,
@@ -2534,6 +2535,7 @@ struct AmmRuntimeActor {
     interest_revision: u64,
     interest_revisions: watch::Sender<u64>,
     subscriber: Option<AmmSubscriberControl>,
+    adoption: adoption::AmmAdoptionQueue,
     cold_start_worker: Option<AmmColdStartWorkerControl>,
     scheduled_work: BTreeMap<RuntimeWorkId, AmmScheduledPoolWork>,
     scheduled_discovery: BTreeMap<RuntimeWorkId, AmmScheduledDiscoveryWork>,
@@ -2565,6 +2567,7 @@ enum AmmActorInput {
     Shutdown,
     Control(Option<Box<AmmRuntimeCommand>>),
     Canonical(Option<AmmCanonicalCommand>),
+    Adopt,
 }
 
 fn amm_event_refs(batch: &ReactiveInputBatch<Ethereum>) -> Vec<AmmEventRef> {
@@ -2640,6 +2643,10 @@ impl AmmRuntimeActor {
                     self.handle_canonical(command).await;
                 }
                 AmmActorInput::Canonical(None) => canonical_open = false,
+                AmmActorInput::Adopt => {
+                    canonical_streak = 0;
+                    self.adopt_loaded_pools().await;
+                }
             }
         }
         if let Some(worker) = self.cold_start_worker.take() {
@@ -2657,12 +2664,14 @@ impl AmmRuntimeActor {
         controls_open: bool,
         canonical_open: bool,
     ) -> AmmActorInput {
+        let adopt = self.adoption_is_due();
         if prefer_control {
             tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => AmmActorInput::Shutdown,
                 command = self.commands.recv(), if controls_open => AmmActorInput::Control(command.map(Box::new)),
                 command = self.canonical.recv(), if canonical_open => AmmActorInput::Canonical(command),
+                () = std::future::ready(()), if adopt => AmmActorInput::Adopt,
             }
         } else {
             tokio::select! {
@@ -2670,6 +2679,7 @@ impl AmmRuntimeActor {
                 _ = self.shutdown.changed() => AmmActorInput::Shutdown,
                 command = self.canonical.recv(), if canonical_open => AmmActorInput::Canonical(command),
                 command = self.commands.recv(), if controls_open => AmmActorInput::Control(command.map(Box::new)),
+                () = std::future::ready(()), if adopt => AmmActorInput::Adopt,
             }
         }
     }
@@ -2838,15 +2848,8 @@ impl AmmRuntimeActor {
                 response,
             } => {
                 let _ = response.send(
-                    self.install_prepared_pools(
-                        pools,
-                        baseline,
-                        &[],
-                        None,
-                        None,
-                        AmmPreparedInstallPolicy::new(false, &BTreeSet::new()),
-                    )
-                    .await,
+                    self.install_prepared_pools(pools, baseline, &[], None)
+                        .await,
                 );
             }
             AmmRuntimeCommand::CommitPreparedPool { prepared, response } => {
@@ -2858,8 +2861,6 @@ impl AmmRuntimeActor {
                         baseline,
                         &storage,
                         accounts.as_ref(),
-                        None,
-                        AmmPreparedInstallPolicy::new(false, &BTreeSet::new()),
                     )
                     .await,
                 );
@@ -4439,7 +4440,23 @@ impl AmmRuntimeActor {
         intent: AmmPendingFollowUpIntent,
     ) {
         match (&intent, self.pending_followup_intents.get_mut(&pool)) {
-            (AmmPendingFollowUpIntent::Deferred(_), Some(AmmPendingFollowUpIntent::Repair(_))) => {}
+            (
+                AmmPendingFollowUpIntent::Deferred(deferred),
+                Some(AmmPendingFollowUpIntent::Repair(existing)),
+            ) => {
+                *existing = include_deferred(deferred, std::mem::take(existing));
+            }
+            (
+                AmmPendingFollowUpIntent::Repair(repair),
+                Some(existing @ AmmPendingFollowUpIntent::Deferred(_)),
+            ) => {
+                if let AmmPendingFollowUpIntent::Deferred(deferred) = &*existing {
+                    *existing = AmmPendingFollowUpIntent::Repair(include_deferred(
+                        deferred,
+                        repair.clone(),
+                    ));
+                }
+            }
             (
                 AmmPendingFollowUpIntent::Repair(incoming),
                 Some(AmmPendingFollowUpIntent::Repair(existing)),
@@ -5537,85 +5554,6 @@ impl AmmRuntimeActor {
         detached
     }
 
-    async fn commit_scheduled_pool(
-        &mut self,
-        prepared: AmmPreparedPoolState,
-    ) -> Result<Arc<AmmChangeSet>, AmmRuntimeCommandError> {
-        let (registration, baseline, storage, accounts, deferred, schedule) = prepared.into_parts();
-        let (work, pool) = schedule.ok_or_else(|| {
-            AmmRuntimeCommandError::ColdStartWorker(
-                "scheduled prepared state has no generation proof".to_owned(),
-            )
-        })?;
-        let scheduled = self
-            .scheduled_work
-            .get(&work)
-            .cloned()
-            .ok_or_else(|| AmmRuntimeCommandError::StaleWork(work.clone()))?;
-        if scheduled.reservation.instance() != &pool
-            || scheduled.registration.key != registration.key
-            || self.pending_pool_work.get(&registration.key) != Some(&work)
-            || self
-                .engine
-                .ownership()
-                .active_adapter(scheduled.adapter.key())
-                != Some(&scheduled.adapter)
-            || (scheduled.discovery_owner.is_some() && scheduled.supporting_discovery.is_empty())
-            || scheduled
-                .supporting_discovery
-                .iter()
-                .any(|owner| self.engine.ownership().active_discovery(owner.key()) != Some(owner))
-        {
-            return Err(AmmRuntimeCommandError::StaleWork(work));
-        }
-        // One-pool publication can emit registration, lifecycle, health, and
-        // state-commit events before the three terminal work events.
-        self.next_event_sequence(7)?;
-        let deferred_slots = deferred
-            .iter()
-            .filter_map(|work| match work {
-                DeferredWork::VerifySlots(slots)
-                | DeferredWork::Repair(RepairAction::VerifySlots(slots)) => Some(slots),
-                _ => None,
-            })
-            .flatten()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let changes = self
-            .install_prepared_pools(
-                vec![registration],
-                baseline,
-                &storage,
-                accounts.as_ref(),
-                Some(&scheduled.reservation),
-                AmmPreparedInstallPolicy::new(true, &deferred_slots),
-            )
-            .await?;
-        if self
-            .active_work
-            .get(&work)
-            .is_some_and(|progress| progress.completed() == 0)
-        {
-            self.report_scheduled_round(&work, 0, None)?;
-        }
-        self.registration_evidence
-            .insert(pool.clone(), scheduled.evidence.clone());
-        if !scheduled.revalidations.is_empty() {
-            self.registration_revalidation
-                .insert(pool.clone(), scheduled.revalidations.clone());
-        }
-        self.scheduled_work.remove(&work);
-        self.pending_pool_work.remove(pool.key());
-        self.pending_lifecycles.remove(&pool);
-        self.active_work.remove(&work);
-        self.publish_runtime_events(vec![AmmRuntimeEventKind::WorkCompleted { work }])?;
-        if !deferred.is_empty() {
-            self.retain_followup_intent(pool, AmmPendingFollowUpIntent::Deferred(deferred));
-            self.drain_followup_intents();
-        }
-        Ok(changes)
-    }
-
     fn fail_scheduled_work(
         &mut self,
         work: &RuntimeWorkId,
@@ -5799,8 +5737,6 @@ impl AmmRuntimeActor {
         baseline: AmmStatePoint,
         prepared_storage: &[AmmPreparedStorage],
         prepared_accounts: Option<&evm_fork_cache::PreparedAccountPatch>,
-        reservation: Option<&AmmPoolGenerationReservation>,
-        policy: AmmPreparedInstallPolicy<'_>,
     ) -> Result<Arc<AmmChangeSet>, AmmRuntimeCommandError> {
         if self.subscriber.is_none() {
             self.drain_ready_canonical().await;
@@ -5818,22 +5754,16 @@ impl AmmRuntimeActor {
         {
             return Err(AmmRuntimeCommandError::PoolNotReady(pool.key.clone()));
         }
-        if reservation.is_none()
-            && let Some(pool) = pools
-                .iter()
-                .find(|pool| self.pending_pool_work.contains_key(&pool.key))
+        if let Some(pool) = pools
+            .iter()
+            .find(|pool| self.pending_pool_work.contains_key(&pool.key))
         {
             return Err(AmmRuntimeCommandError::PoolAlreadyScheduled(
                 pool.key.clone(),
             ));
         }
-        self.validate_prepared_pool_state(
-            &pools,
-            prepared_storage,
-            policy.require_artifact,
-            policy.allowed_missing_slots,
-        )?;
-        self.validate_prepared_pool_accounts(&pools, prepared_accounts, policy.require_artifact)?;
+        self.validate_prepared_pool_state(&pools, prepared_storage, false, &BTreeSet::new())?;
+        self.validate_prepared_pool_accounts(&pools, prepared_accounts, false)?;
         if let Some(accounts) = prepared_accounts {
             self.cache
                 .validate_prepared_account_patch(accounts)
@@ -5853,13 +5783,7 @@ impl AmmRuntimeActor {
             .ok_or_else(|| RuntimeSequenceOverflow::new("AmmRuntimeEvent.sequence"))?;
         let _preflight_identity = self.next_commit_identity(maximum_events)?;
         let pool_keys: Vec<_> = pools.iter().map(|pool| pool.key.clone()).collect();
-        let plans = match reservation {
-            Some(reservation) => vec![
-                self.engine
-                    .preview_reserved_pool_subscription(reservation, &pools[0])?,
-            ],
-            None => self.engine.preview_pool_subscriptions(&pools)?,
-        };
+        let plans = self.engine.preview_pool_subscriptions(&pools)?;
         let expected_instances: Vec<_> = plans.iter().map(|plan| plan.instance().clone()).collect();
         let subscriber = self.subscriber.clone();
         let subscriber_transaction = match &subscriber {
@@ -5883,42 +5807,21 @@ impl AmmRuntimeActor {
                     actual: baseline,
                 });
             }
-            self.validate_prepared_pool_state(
-                &pools,
-                prepared_storage,
-                policy.require_artifact,
-                policy.allowed_missing_slots,
-            )?;
-            self.validate_prepared_pool_accounts(
-                &pools,
-                prepared_accounts,
-                policy.require_artifact,
-            )?;
+            self.validate_prepared_pool_state(&pools, prepared_storage, false, &BTreeSet::new())?;
+            self.validate_prepared_pool_accounts(&pools, prepared_accounts, false)?;
             if let Some(accounts) = prepared_accounts {
                 self.cache
                     .validate_prepared_account_patch(accounts)
                     .map_err(|error| AmmRuntimeCommandError::ColdStartWorker(error.to_string()))?;
             }
-            let next_interest_revision = if pools.is_empty() {
-                self.interest_revision
-            } else {
-                self.interest_revision
-                    .checked_add(1)
-                    .ok_or(AmmRuntimeCommandError::InterestRevisionExhausted)?
-            };
-            let identity = self.next_commit_identity(maximum_events)?;
-            Ok((next_interest_revision, identity))
+            Ok(())
         })();
-        let (next_interest_revision, (version, first_sequence)) = match post_fence {
-            Ok(preflight) => preflight,
-            Err(error) => {
-                if let (Some(subscriber), Some(transaction)) = (&subscriber, subscriber_transaction)
-                {
-                    let _ = subscriber.abort(transaction).await;
-                }
-                return Err(error);
+        if let Err(error) = post_fence {
+            if let (Some(subscriber), Some(transaction)) = (&subscriber, subscriber_transaction) {
+                let _ = subscriber.abort(transaction).await;
             }
-        };
+            return Err(error);
+        }
         let permit = match self.reserve_critical().await {
             Ok(permit) => permit,
             Err(error) => {
@@ -5930,13 +5833,7 @@ impl AmmRuntimeActor {
             }
         };
         let storage_rollback = self.apply_prepared_storage(prepared_storage);
-        let lifecycle_result = match reservation {
-            Some(reservation) => self
-                .engine
-                .commit_pool_reservation(reservation, pools[0].clone()),
-            None => self.engine.add_pools(pools),
-        };
-        let lifecycle = match lifecycle_result {
+        let lifecycle = match self.engine.add_pools(pools) {
             Ok(lifecycle) => lifecycle,
             Err(error) => {
                 self.restore_prepared_storage(&storage_rollback);
@@ -5976,9 +5873,40 @@ impl AmmRuntimeActor {
         } else {
             Vec::new()
         };
+        let published = self
+            .publish_added_pools(
+                lifecycle.registered_pools(),
+                live_transitions,
+                prepared_accounts,
+                subscriber.as_ref().zip(subscriber_transaction),
+                permit,
+            )
+            .await;
+        if published.is_err() {
+            self.rollback_added_pools(&pool_keys, subscriber.as_ref(), subscriber_transaction)
+                .await;
+            self.restore_prepared_storage(&storage_rollback);
+        }
+        published
+    }
+
+    /// Hand delivery of the registered `added` pools to the subscriber and publish them.
+    ///
+    /// On an error nothing was published; the caller rolls its registration back.
+    async fn publish_added_pools(
+        &mut self,
+        added: &[super::PoolInstanceId],
+        live: Vec<super::PoolInstanceId>,
+        accounts: impl IntoIterator<Item = &evm_fork_cache::PreparedAccountPatch>,
+        subscriber: Option<(
+            &AmmSubscriberControl,
+            super::subscriber_driver::SubscriberTransaction,
+        )>,
+        permit: Option<mpsc::OwnedPermit<Arc<AmmStateCommit>>>,
+    ) -> Result<Arc<AmmChangeSet>, AmmRuntimeCommandError> {
         let mut revisions = (*self.revisions).clone();
-        let mut pool_changes = Vec::with_capacity(lifecycle.registered_pools().len());
-        for pool in lifecycle.registered_pools() {
+        let mut pool_changes = Vec::with_capacity(added.len());
+        for pool in added {
             let revision = PoolStateRevision::new(0);
             revisions.insert(pool.clone(), revision);
             pool_changes.push(AmmPoolChange::new(
@@ -5988,29 +5916,17 @@ impl AmmRuntimeActor {
                 super::AmmChangeImpact::all(),
             ));
         }
-        let registry_snapshot =
-            match AdapterRegistrySnapshot::try_new(self.engine.registry(), self.engine.ownership())
-            {
-                Ok(snapshot) => Arc::new(snapshot),
-                Err(error) => {
-                    self.rollback_added_pools(
-                        &pool_keys,
-                        subscriber.as_ref(),
-                        subscriber_transaction,
-                    )
-                    .await;
-                    self.restore_prepared_storage(&storage_rollback);
-                    return Err(error.into());
-                }
-            };
+        let registry_snapshot = Arc::new(AdapterRegistrySnapshot::try_new(
+            self.engine.registry(),
+            self.engine.ownership(),
+        )?);
         let quality = self.registry_quality();
-        let mut observer_events = lifecycle
-            .registered_pools()
+        let mut observer_events = added
             .iter()
             .cloned()
             .map(|pool| AmmRuntimeEventKind::RegistrationAccepted { pool })
             .collect::<Vec<_>>();
-        observer_events.extend(live_transitions.into_iter().map(|pool| {
+        observer_events.extend(live.into_iter().map(|pool| {
             AmmRuntimeEventKind::PoolLifecycleTransition {
                 pool,
                 from: PoolRuntimeState::Searchable,
@@ -6023,40 +5939,43 @@ impl AmmRuntimeActor {
                 to: runtime_health(quality),
             });
         }
+        let (version, first_sequence) = self.next_commit_identity(observer_events.len() + 1)?;
         observer_events.push(AmmRuntimeEventKind::StateCommitted {
             version,
             point: self.point,
         });
-        let changes = match AmmChangeSet::new(version, self.point, quality, pool_changes, [], false)
-        {
-            Ok(changes) => Arc::new(changes),
-            Err(error) => {
-                self.rollback_added_pools(&pool_keys, subscriber.as_ref(), subscriber_transaction)
-                    .await;
-                self.restore_prepared_storage(&storage_rollback);
-                return Err(error.into());
-            }
+        let changes = Arc::new(AmmChangeSet::new(
+            version,
+            self.point,
+            quality,
+            pool_changes,
+            [],
+            false,
+        )?);
+        let next_interest_revision = if added.is_empty() {
+            self.interest_revision
+        } else {
+            self.interest_revision
+                .checked_add(1)
+                .ok_or(AmmRuntimeCommandError::InterestRevisionExhausted)?
         };
-        if let (Some(subscriber), Some(transaction)) = (&subscriber, subscriber_transaction)
+        if let Some((subscriber, transaction)) = subscriber
             && let Err(error) = subscriber
                 .commit(transaction, next_interest_revision, self.point)
                 .await
         {
-            self.rollback_added_pools(&pool_keys, Some(subscriber), Some(transaction))
-                .await;
-            self.restore_prepared_storage(&storage_rollback);
             self.mark_untrusted();
             return Err(AmmRuntimeCommandError::Subscriber(error.to_string()));
         }
         self.interest_revision = next_interest_revision;
         self.interest_revisions.send_replace(next_interest_revision);
-        if let Some(accounts) = prepared_accounts
-            && let Err(error) = self.cache.apply_prepared_account_patch(accounts)
-        {
-            self.mark_untrusted();
-            return Err(AmmRuntimeCommandError::ColdStartWorker(error.to_string()));
+        for accounts in accounts {
+            if let Err(error) = self.cache.apply_prepared_account_patch(accounts) {
+                self.mark_untrusted();
+                return Err(AmmRuntimeCommandError::ColdStartWorker(error.to_string()));
+            }
         }
-        for pool in lifecycle.registered_pools() {
+        for pool in added {
             self.registration_evidence
                 .entry(pool.clone())
                 .or_insert_with(|| {
@@ -6068,7 +5987,7 @@ impl AmmRuntimeActor {
                     )
                 });
         }
-        self.forget_ended_attempts(&pool_keys.into_iter().collect());
+        self.forget_ended_attempts(&added.iter().map(|pool| pool.key().clone()).collect());
         Ok(self.publish_commit(
             changes,
             registry_snapshot,

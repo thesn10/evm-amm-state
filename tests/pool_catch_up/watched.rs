@@ -1,12 +1,11 @@
 //! A protocol whose logs announce changes without carrying them, loaded in two rounds.
-#![allow(dead_code)]
 
 use alloy_primitives::{Address, B256, Log, LogData, U256};
 use evm_amm_state::adapters::{
     AdapterColdStartPlanner, AdapterEvent, AdapterEventKind, AdapterEventResult, AmmAdapter,
     ColdStartOutcome, ColdStartPlan, ColdStartPolicy, ColdStartReport, ColdStartResults,
     ColdStartRunReport, ColdStartStep, CustomPoolKey, EventSource, PoolKey, PoolRegistration,
-    PoolStateDependencies, PoolStatus, ProtocolId, RepairAction, StateSlot, StateView,
+    PoolStateDependencies, PoolStatus, ProtocolId, RepairAction, StateSlot, StateUpdate, StateView,
     UnsupportedReason, UpdateQuality,
 };
 use evm_amm_state::revm::state::AccountInfo;
@@ -21,17 +20,23 @@ pub const SLOTS: [U256; 2] = [U256::ZERO, U256::from_limbs([1, 0, 0, 0])];
 /// Asks for a full reload after every log instead of its two slots.
 pub const RELOADED: &str = "reloaded";
 pub const WATCHED: &str = "watched";
+/// Its logs carry the new value, and its second slot lies in the vault all pools of this kind share.
+pub const SHARED: &str = "shared";
+pub const VAULT: Address = Address::repeat_byte(0xfa);
+
+fn slots(protocol: &str, address: Address) -> [(Address, U256); 2] {
+    let second = if protocol == SHARED { VAULT } else { address };
+    [(address, SLOTS[0]), (second, SLOTS[1])]
+}
 
 pub struct WatchedAdapter(pub &'static str);
 
 pub fn pool(chain: &Chain, protocol: &'static str, id: u8) -> PoolRegistration {
     let address = Address::repeat_byte(id);
     let value = U256::from(id);
-    chain.install(
-        address,
-        AccountInfo::default(),
-        &SLOTS.map(|slot| (slot, value)),
-    );
+    for (holder, slot) in slots(protocol, address) {
+        chain.install(holder, AccountInfo::default(), &[(slot, value)]);
+    }
     PoolRegistration::new(PoolKey::Custom(CustomPoolKey::Address {
         protocol,
         address,
@@ -40,13 +45,18 @@ pub fn pool(chain: &Chain, protocol: &'static str, id: u8) -> PoolRegistration {
 
 /// Set both slots of the pool at `address` and announce it.
 pub fn change(address: Address, value: u64) -> Tx {
+    change_of(WATCHED, address, value)
+}
+
+pub fn change_of(protocol: &str, address: Address, value: u64) -> Tx {
+    let value = U256::from(value);
     Tx::Raw {
-        writes: SLOTS
-            .map(|slot| (address, slot, U256::from(value)))
+        writes: slots(protocol, address)
+            .map(|(holder, slot)| (holder, slot, value))
             .to_vec(),
         logs: vec![Log {
             address,
-            data: LogData::new_unchecked(vec![CHANGED], Default::default()),
+            data: LogData::new_unchecked(vec![CHANGED], value.to_be_bytes_vec().into()),
         }],
     }
 }
@@ -65,7 +75,7 @@ impl AmmAdapter for WatchedAdapter {
         let address = pool.key.address().expect("address keyed");
         PoolStateDependencies::default()
             .with_associated_addresses([address])
-            .with_slots(SLOTS.map(|slot| StateSlot::new(address, slot)))
+            .with_slots(slots(self.0, address).map(|(holder, slot)| StateSlot::new(holder, slot)))
     }
 
     fn cold_start_planner(
@@ -74,7 +84,7 @@ impl AmmAdapter for WatchedAdapter {
         policy: ColdStartPolicy,
     ) -> Result<Box<dyn AdapterColdStartPlanner>, UnsupportedReason> {
         Ok(Box::new(Planner {
-            address: pool.key.address().expect("address keyed"),
+            slots: slots(self.0, pool.key.address().expect("address keyed")),
             policy,
             round: 0,
         }))
@@ -86,6 +96,21 @@ impl AmmAdapter for WatchedAdapter {
         log: &Log,
         _view: &dyn StateView,
     ) -> AdapterEventResult {
+        let event = |quality| {
+            AdapterEvent::new(
+                pool.key.clone(),
+                log.address,
+                CHANGED,
+                AdapterEventKind::Unknown,
+                quality,
+            )
+        };
+        if self.0 == SHARED {
+            let value = U256::from_be_slice(&log.data.data);
+            let updates = slots(self.0, log.address)
+                .map(|(holder, slot)| StateUpdate::slot(holder, slot, value));
+            return AdapterEventResult::event(event(UpdateQuality::Exact).with_updates(updates));
+        }
         let repair = if self.0 == RELOADED {
             RepairAction::ColdStart {
                 pool: pool.key.clone(),
@@ -94,21 +119,12 @@ impl AmmAdapter for WatchedAdapter {
         } else {
             RepairAction::VerifySlots(SLOTS.map(|slot| (log.address, slot)).to_vec())
         };
-        AdapterEventResult::event(
-            AdapterEvent::new(
-                pool.key.clone(),
-                log.address,
-                CHANGED,
-                AdapterEventKind::Unknown,
-                UpdateQuality::RequiresRepair,
-            )
-            .with_repair(repair),
-        )
+        AdapterEventResult::event(event(UpdateQuality::RequiresRepair).with_repair(repair))
     }
 }
 
 struct Planner {
-    address: Address,
+    slots: [(Address, U256); 2],
     policy: ColdStartPolicy,
     round: usize,
 }
@@ -116,7 +132,7 @@ struct Planner {
 impl Planner {
     fn plan(&self) -> ColdStartPlan {
         let mut plan = ColdStartPlan::default();
-        plan.verify.push((self.address, SLOTS[self.round]));
+        plan.verify.push(self.slots[self.round]);
         plan
     }
 }
@@ -142,7 +158,7 @@ impl AdapterColdStartPlanner for Planner {
         pool.status = PoolStatus::Ready;
         let mut report = ColdStartReport::new(pool.key.clone(), self.policy);
         report.status = PoolStatus::Ready;
-        report.verified_slots = SLOTS.map(|slot| (self.address, slot)).to_vec();
+        report.verified_slots = self.slots.to_vec();
         if run.failed_slots > 0 {
             let slots = report.verified_slots.clone();
             return ColdStartOutcome::NeedsRepair(report, RepairAction::VerifySlots(slots));

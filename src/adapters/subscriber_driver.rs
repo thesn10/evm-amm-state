@@ -4,7 +4,6 @@
 mod timing;
 
 mod bloom;
-#[cfg_attr(not(test), allow(dead_code))]
 mod catch_up;
 mod event_only;
 mod filters;
@@ -13,9 +12,8 @@ pub mod observation;
 mod reconciliation;
 #[cfg(feature = "uniswap-v3")]
 mod staking;
+pub(crate) use catch_up::AmmLoadedOwner;
 use catch_up::BeginCatchUp;
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use catch_up::{AmmLoadedOwner, AmmSubscriberCatchUp};
 use filters::reconciliation_filters;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -294,8 +292,6 @@ pub enum AmmSubscriberDriverError {
     TransactionInProgress,
     /// An expected exact owner generation was absent or in the wrong state.
     OwnerState,
-    /// Stage 4 received owner-only catch-up outside its current-point commit seam.
-    OwnerCatchupRequiresStaging,
     /// Strict event-only configuration or canonical continuity was not satisfied.
     EventOnly(&'static str),
 }
@@ -342,10 +338,6 @@ impl fmt::Display for AmmSubscriberDriverError {
                 write!(f, "an AMM subscriber transaction is already in progress")
             }
             Self::OwnerState => write!(f, "AMM subscriber owner is absent or in the wrong state"),
-            Self::OwnerCatchupRequiresStaging => write!(
-                f,
-                "owner-only catch-up requires the progressive staging scheduler"
-            ),
             Self::EventOnly(reason) => write!(f, "event-only canonical delivery: {reason}"),
         }
     }
@@ -1528,8 +1520,11 @@ where
                     source_ingress,
                 );
             }
-            if !scoped.scope().is_canonical() {
-                return Err(AmmSubscriberDriverError::OwnerCatchupRequiresStaging);
+            // A log only new owners wait for came in while they were staged: a later block has it.
+            if scoped.scope().is_preconfirmed() {
+                return Err(AmmSubscriberDriverError::InvalidCanonicalLog(
+                    "preconfirmed input was mixed with canonical input",
+                ));
             }
             #[cfg(feature = "ingress-timing")]
             if let Some(observation) = self.observation.as_mut() {

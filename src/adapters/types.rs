@@ -2470,8 +2470,8 @@ impl RepairAction {
     ///
     /// `None` is absorbing (`x.combine(None) == x`, `None.combine(x) == x`),
     /// matching same-shape variants are unioned (`VerifySlots` by slot,
-    /// same-address `PurgeSlots` by slot), and any other pairing falls through
-    /// to `other`.
+    /// same-address `PurgeSlots` by slot), a `ColdStart` covers any other
+    /// repair, and any other pairing falls through to `other`.
     pub(crate) fn combine(self, other: RepairAction) -> RepairAction {
         match (self, other) {
             (RepairAction::None, repair) | (repair, RepairAction::None) => repair,
@@ -2503,6 +2503,8 @@ impl RepairAction {
                     slots: left_slots,
                 }
             }
+            (_, cold_start @ RepairAction::ColdStart { .. })
+            | (cold_start @ RepairAction::ColdStart { .. }, _) => cold_start,
             (_, other) => other,
         }
     }
@@ -2815,6 +2817,17 @@ mod tests {
             RepairAction::None.combine(RepairAction::None),
             RepairAction::None
         );
+    }
+
+    #[test]
+    fn combine_keeps_the_complete_reload() {
+        let verify = RepairAction::VerifySlots(vec![(addr(0x11), U256::from(1))]);
+        let reload = RepairAction::ColdStart {
+            pool: PoolKey::UniswapV2(addr(0x11)),
+            policy: ColdStartPolicy::Eager,
+        };
+        assert_eq!(reload.clone().combine(verify.clone()), reload);
+        assert_eq!(verify.combine(reload.clone()), reload);
     }
 
     #[test]

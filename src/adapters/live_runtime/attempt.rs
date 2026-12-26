@@ -58,7 +58,7 @@ impl AmmAttemptError {
         }
     }
 
-    fn is_transient(&self) -> bool {
+    pub(super) fn is_transient(&self) -> bool {
         match self {
             Self::Runtime(error) => matches!(
                 error,

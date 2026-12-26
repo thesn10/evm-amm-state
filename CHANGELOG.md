@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PoolRuntimeState::Failed` now means loading gave up for good, with the reason
   in `AmmRuntimeStatusSnapshot::failures`; requesting the key again replaces its
   old lifecycle entries.
+- With a subscriber attached, a new pool keeps the state of the block it was
+  loaded at (`PoolRuntimeState::CatchingUp`) and joins at the current block with
+  the logs it missed, together with every other waiting pool in one delivery
+  pause. A moving chain no longer discards finished loads.
+- A `ColdStart` repair is no longer replaced by a partial one, and deferred reads
+  survive a repair of the same pool.
+- A log arriving for an owner while it is being staged no longer stops the
+  subscriber driver. `AmmSubscriberDriverError::OwnerCatchupRequiresStaging` is gone.
 - A block announced while the log stream of a newly added owner was still being
   subscribed is reconciled instead of sealed from that stream.
 - Curve events now re-read `external_slots` (not the V3 oracle cells, which follow

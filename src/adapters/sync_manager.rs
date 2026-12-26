@@ -1074,6 +1074,30 @@ impl AmmSyncEngine {
         true
     }
 
+    /// Undo committed reservations of `reservations`, leaving every one of them open again.
+    ///
+    /// Returns `false` when a registered pool could not be removed.
+    #[cfg(feature = "live-runtime")]
+    pub(crate) fn reopen_pool_reservations(
+        &mut self,
+        reservations: &[AmmPoolGenerationReservation],
+    ) -> bool {
+        let committed: Vec<_> = reservations
+            .iter()
+            .map(|reservation| &reservation.instance)
+            .filter(|instance| self.ownership.active_pool(instance.key()) == Some(*instance))
+            .cloned()
+            .collect();
+        let keys: Vec<_> = committed.iter().map(|pool| pool.key().clone()).collect();
+        let removed = self.remove_pools(&keys).is_ok();
+        for instance in committed {
+            self.lifecycles
+                .set_pool(instance.clone(), PoolRuntimeState::Queued);
+            self.reservations.insert(instance.key().clone(), instance);
+        }
+        removed
+    }
+
     fn validate_pool_reservation(
         &self,
         reservation: &AmmPoolGenerationReservation,
@@ -2350,6 +2374,15 @@ impl AmmSyncEngine {
             self.set_pool_status(key, PoolStatus::Degraded);
         }
         affected
+    }
+
+    /// Keep `pools` degraded until a complete reload replaces them.
+    #[cfg(feature = "live-runtime")]
+    pub(crate) fn require_pool_reload(&mut self, pools: &[PoolKey]) {
+        for pool in pools {
+            self.set_pool_status(pool, PoolStatus::Degraded);
+        }
+        self.require_explicit_refresh(pools);
     }
 
     fn require_explicit_refresh(&mut self, pools: &[PoolKey]) {
