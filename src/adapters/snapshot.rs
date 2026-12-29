@@ -645,3 +645,53 @@ mod ingress_feature_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::{AmmAdapter, CustomPoolKey, PoolStatus, ProtocolId};
+
+    struct Adapter;
+
+    impl AmmAdapter for Adapter {
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::Custom("sharing-test")
+        }
+    }
+
+    fn key(byte: u8) -> PoolKey {
+        PoolKey::Custom(CustomPoolKey::Address {
+            protocol: "sharing-test",
+            address: alloy_primitives::Address::repeat_byte(byte),
+        })
+    }
+
+    #[test]
+    fn unchanged_registrations_are_shared_between_snapshots() {
+        let mut registry = AdapterRegistry::new();
+        registry.register_adapter(Arc::new(Adapter)).unwrap();
+        for byte in [1, 2] {
+            registry
+                .register_pool(PoolRegistration::new(key(byte)))
+                .unwrap();
+        }
+        let ownership = AmmOwnershipIndex::from_registry(&registry).unwrap();
+        let first = AdapterRegistrySnapshot::try_new(&registry, &ownership).unwrap();
+
+        registry.pool_mut(&key(2)).unwrap().status = PoolStatus::Ready;
+        let second = AdapterRegistrySnapshot::try_new(&registry, &ownership).unwrap();
+
+        let shared = |byte| {
+            Arc::ptr_eq(
+                first.registry.pool_shared(&key(byte)).unwrap(),
+                second.registry.pool_shared(&key(byte)).unwrap(),
+            )
+        };
+        assert!(shared(1));
+        assert!(!shared(2));
+        assert_eq!(
+            first.registry.pool(&key(2)).unwrap().status,
+            PoolStatus::Pending
+        );
+    }
+}

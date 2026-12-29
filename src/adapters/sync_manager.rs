@@ -418,7 +418,7 @@ impl AmmPoolRefreshReport {
 }
 
 struct PreparedPoolAddition {
-    registration: PoolRegistration,
+    registration: Arc<PoolRegistration>,
     instance: PoolInstanceId,
     ownership: PoolOwnership,
     handler: Arc<AmmPoolReactiveHandler>,
@@ -1152,35 +1152,37 @@ impl AmmSyncEngine {
         }
 
         let mut committed = Vec::new();
-        for pool in &prepared {
-            if let Err(error) = self.registry.register_pool(pool.registration.clone()) {
+        let mut lifecycles = Vec::with_capacity(prepared.len());
+        for pool in prepared {
+            let key = pool.instance.key().clone();
+            if let Err(error) = self.registry.register_shared(pool.registration.clone()) {
                 self.rollback_added_pools(&committed, &installed);
                 return Err(error.into());
             }
-            if let Err(error) = self.routing.register_pool(pool.registration.clone()) {
-                self.registry.unregister_pool(&pool.registration.key);
+            if let Err(error) = self.routing.register_pool(pool.registration) {
+                self.registry.unregister_pool(&key);
                 self.rollback_added_pools(&committed, &installed);
                 return Err(error.into());
             }
-            if let Err(error) = self.ownership.insert_pool(pool.ownership.clone()) {
-                self.registry.unregister_pool(&pool.registration.key);
-                self.routing.unregister_pool(&pool.registration.key);
+            if let Err(error) = self.ownership.insert_pool(pool.ownership) {
+                self.registry.unregister_pool(&key);
+                self.routing.unregister_pool(&key);
                 self.rollback_added_pools(&committed, &installed);
                 return Err(error.into());
             }
-            committed.push(pool.instance.clone());
+            committed.push(pool.instance);
+            lifecycles.push(pool.lifecycle);
         }
 
-        let readopted_keys: HashSet<_> = prepared
+        let readopted_keys: HashSet<_> = committed
             .iter()
-            .map(|pool| pool.instance.key().clone())
+            .map(|instance| instance.key().clone())
             .collect();
-        for pool in prepared {
+        for (instance, lifecycle) in committed.iter().zip(lifecycles) {
             self.generations
                 .pools
-                .insert(pool.instance.key().clone(), pool.instance.generation());
-            self.lifecycles
-                .set_pool(pool.instance.clone(), pool.lifecycle);
+                .insert(instance.key().clone(), instance.generation());
+            self.lifecycles.set_pool(instance.clone(), lifecycle);
         }
         self.degraded_pool_count = self.degraded_pool_count.saturating_add(
             committed
@@ -1316,7 +1318,7 @@ impl AmmSyncEngine {
         let replacement_handler = Arc::new(AmmPoolReactiveHandler::from_registration(
             self.routing.clone(),
             instance.clone(),
-            replacement.clone(),
+            Arc::new(replacement.clone()),
             adapter,
             sources,
         ));
@@ -1527,6 +1529,8 @@ impl AmmSyncEngine {
         if self.runtime.contains_handler(ownership.handler()) {
             return Err(RegisterError::DuplicateHandler(ownership.handler().clone()).into());
         }
+        let lifecycle = pool_runtime_state(registration.status);
+        let registration = Arc::new(registration);
         let handler = Arc::new(AmmPoolReactiveHandler::from_registration(
             self.routing.clone(),
             instance.clone(),
@@ -1534,7 +1538,6 @@ impl AmmSyncEngine {
             adapter,
             sources,
         ));
-        let lifecycle = pool_runtime_state(registration.status);
         Ok(PreparedPoolAddition {
             registration,
             instance,

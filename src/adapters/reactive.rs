@@ -333,12 +333,15 @@ impl AmmReactiveRoutingContext {
         std::mem::replace(&mut *current, registry)
     }
 
-    pub(crate) fn register_pool(&self, pool: PoolRegistration) -> Result<(), super::RegistryError> {
+    pub(crate) fn register_pool(
+        &self,
+        pool: Arc<PoolRegistration>,
+    ) -> Result<(), super::RegistryError> {
         let mut current = self
             .registry
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::make_mut(&mut current).register_pool(pool)
+        Arc::make_mut(&mut current).register_shared(pool)
     }
 
     pub(crate) fn unregister_pool(&self, pool: &PoolKey) -> Option<PoolRegistration> {
@@ -417,7 +420,7 @@ pub struct AmmPoolReactiveHandler {
     id: HandlerId,
     instance: PoolInstanceId,
     routing: AmmReactiveRoutingContext,
-    pool: PoolRegistration,
+    pool: Arc<PoolRegistration>,
     adapter: Arc<dyn AmmAdapter>,
     sources: Vec<EventSource>,
 }
@@ -450,7 +453,7 @@ impl AmmPoolReactiveHandler {
         let registry = routing.registry();
         let pool = instance.key().clone();
         let registration = registry
-            .pool(&pool)
+            .pool_shared(&pool)
             .cloned()
             .ok_or_else(|| AmmPoolReactiveHandlerError::UnknownPool(pool.clone()))?;
         let adapter = registry
@@ -471,7 +474,7 @@ impl AmmPoolReactiveHandler {
     pub(crate) fn from_registration(
         routing: AmmReactiveRoutingContext,
         instance: PoolInstanceId,
-        pool: PoolRegistration,
+        pool: Arc<PoolRegistration>,
         adapter: Arc<dyn AmmAdapter>,
         sources: Vec<EventSource>,
     ) -> Self {
@@ -500,7 +503,7 @@ impl AmmPoolReactiveHandler {
     }
 
     /// Logical pool owned by this handler.
-    pub const fn pool(&self) -> &PoolRegistration {
+    pub fn pool(&self) -> &PoolRegistration {
         &self.pool
     }
 

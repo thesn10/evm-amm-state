@@ -15,7 +15,7 @@ use evm_fork_cache::access_set::StorageAccessList as UpstreamStorageAccessList;
 #[derive(Clone)]
 pub struct AdapterRegistry {
     adapters: HashMap<ProtocolId, Arc<dyn AmmAdapter>>,
-    pools: HashMap<PoolKey, PoolRegistration>,
+    pools: HashMap<PoolKey, Arc<PoolRegistration>>,
     /// Whether [`cold_start`](Self::cold_start) seeds and verifies adapter
     /// runtime bytecode (an optimization over the lazy real-code fetch).
     /// Defaults to `true`; opt out via [`with_code_seeding`](Self::with_code_seeding).
@@ -131,8 +131,15 @@ impl AdapterRegistry {
     ///   another venue's storage. The registration is rejected, never repaired —
     ///   which of the two venues the caller meant is not knowable here.
     pub fn register_pool(&mut self, registration: PoolRegistration) -> Result<(), RegistryError> {
+        self.register_shared(Arc::new(registration))
+    }
+
+    pub(crate) fn register_shared(
+        &mut self,
+        registration: Arc<PoolRegistration>,
+    ) -> Result<(), RegistryError> {
         if self.pools.contains_key(&registration.key) {
-            return Err(RegistryError::DuplicatePool(registration.key));
+            return Err(RegistryError::DuplicatePool(registration.key.clone()));
         }
         registration.check_protocol_agreement()?;
 
@@ -148,7 +155,7 @@ impl AdapterRegistry {
     /// releases that).
     pub fn unregister_pool(&mut self, key: &PoolKey) -> Option<PoolRegistration> {
         self.quote_read_sets.retain(|warmup, _| &warmup.pool != key);
-        self.pools.remove(key)
+        self.pools.remove(key).map(Arc::unwrap_or_clone)
     }
 
     /// Register an adapter under every id it [`serves`](AmmAdapter::protocols).
@@ -227,13 +234,18 @@ impl AdapterRegistry {
 
     /// The registration for `key`, if tracked.
     pub fn pool(&self, key: &PoolKey) -> Option<&PoolRegistration> {
+        self.pool_shared(key).map(Arc::as_ref)
+    }
+
+    /// The registration as shared with registry clones; mutation copies it on write.
+    pub(crate) fn pool_shared(&self, key: &PoolKey) -> Option<&Arc<PoolRegistration>> {
         self.pools.get(key)
     }
 
     /// A mutable borrow of the registration for `key`, if tracked.
     pub fn pool_mut(&mut self, key: &PoolKey) -> Option<&mut PoolRegistration> {
         self.quote_read_sets.retain(|warmup, _| &warmup.pool != key);
-        self.pools.get_mut(key)
+        self.pools.get_mut(key).map(Arc::make_mut)
     }
 
     /// Change only a pool's lifecycle status without invalidating learned quote
@@ -248,14 +260,14 @@ impl AdapterRegistry {
         key: &PoolKey,
         status: super::PoolStatus,
     ) -> Option<PoolRegistration> {
-        let registration = self.pools.get_mut(key)?;
+        let registration = Arc::make_mut(self.pools.get_mut(key)?);
         registration.status = status;
         Some(registration.clone())
     }
 
     /// Iterate the tracked pool registrations.
     pub fn pools(&self) -> impl Iterator<Item = &PoolRegistration> {
-        self.pools.values()
+        self.pools.values().map(Arc::as_ref)
     }
 
     /// Route `log` to the pool it belongs to (generic emitter/topic routing,
@@ -280,7 +292,7 @@ impl AdapterRegistry {
             }
 
             if let Some(key) = adapter.route_log(log, self)
-                && let Some(pool) = self.pools.get(&key)
+                && let Some(pool) = self.pool(&key)
             {
                 return Some(pool);
             }
@@ -290,7 +302,7 @@ impl AdapterRegistry {
     }
 
     pub(crate) fn route_log_generic(&self, log: &Log) -> Option<&PoolRegistration> {
-        self.pools.values().find(|registration| {
+        self.pools().find(|registration| {
             registration
                 .event_sources
                 .iter()

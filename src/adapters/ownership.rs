@@ -5,7 +5,7 @@
 //! vaults: an account purge can affect every pool associated with the vault,
 //! while an ordinary slot write belongs only to pools that declared that slot.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::fmt;
 
 use alloy_primitives::{Address, U256};
@@ -303,6 +303,100 @@ impl PoolOwnershipRemoval {
     }
 }
 
+/// Compact id of an indexed pool instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PoolIdx(u32);
+
+/// Owners of one indexed resource; a single owner is stored without allocating.
+#[derive(Clone, Debug)]
+enum Owners {
+    One(PoolIdx),
+    Many(BTreeSet<PoolIdx>),
+}
+
+impl Owners {
+    fn insert(&mut self, pool: PoolIdx) {
+        match self {
+            Self::One(owner) if *owner == pool => {}
+            Self::One(owner) => *self = Self::Many(BTreeSet::from([*owner, pool])),
+            Self::Many(owners) => {
+                owners.insert(pool);
+            }
+        }
+    }
+
+    /// Returns whether no owner is left.
+    fn remove(&mut self, pool: PoolIdx) -> bool {
+        match self {
+            Self::One(owner) => *owner == pool,
+            Self::Many(owners) => {
+                owners.remove(&pool);
+                if let (1, Some(&last)) = (owners.len(), owners.first()) {
+                    *self = Self::One(last);
+                }
+                false
+            }
+        }
+    }
+
+    fn extend_into(&self, out: &mut Vec<PoolIdx>) {
+        match self {
+            Self::One(owner) => out.push(*owner),
+            Self::Many(owners) => out.extend(owners),
+        }
+    }
+}
+
+/// Two-way mapping between pool instances and compact ids, reusing released ids.
+#[derive(Clone, Debug, Default)]
+struct PoolIds {
+    by_instance: HashMap<PoolInstanceId, PoolIdx>,
+    ids: Vec<PoolInstanceId>,
+    free: Vec<PoolIdx>,
+}
+
+impl PoolIds {
+    fn intern(&mut self, instance: &PoolInstanceId) -> PoolIdx {
+        let idx = match self.free.pop() {
+            Some(idx) => {
+                self.ids[idx.0 as usize] = instance.clone();
+                idx
+            }
+            None => {
+                let idx = u32::try_from(self.ids.len()).expect("fewer than 2^32 indexed pools");
+                self.ids.push(instance.clone());
+                PoolIdx(idx)
+            }
+        };
+        self.by_instance.insert(instance.clone(), idx);
+        idx
+    }
+
+    fn get(&self, instance: &PoolInstanceId) -> Option<PoolIdx> {
+        self.by_instance.get(instance).copied()
+    }
+
+    fn release(&mut self, instance: &PoolInstanceId) {
+        self.free.extend(self.by_instance.remove(instance));
+    }
+
+    /// Canonically ordered, de-duplicated instances behind `owners`.
+    fn resolve<'a>(&self, owners: impl IntoIterator<Item = &'a Owners>) -> Vec<PoolInstanceId> {
+        let mut pools = Vec::new();
+        owners
+            .into_iter()
+            .for_each(|owners| owners.extend_into(&mut pools));
+
+        let mut instances: Vec<_> = pools
+            .into_iter()
+            .map(|pool| self.ids[pool.0 as usize].clone())
+            .collect();
+        instances.sort_unstable();
+        instances.dedup();
+        instances
+    }
+}
+
 /// Bidirectional generation-scoped AMM runtime ownership indexes.
 #[derive(Clone, Debug, Default)]
 pub struct AmmOwnershipIndex {
@@ -311,14 +405,15 @@ pub struct AmmOwnershipIndex {
     active_pools: BTreeMap<PoolKey, PoolInstanceId>,
     pools: BTreeMap<PoolInstanceId, PoolOwnership>,
     handler_pools: HashMap<HandlerId, PoolInstanceId>,
-    adapter_pools: BTreeMap<AdapterInstanceId, BTreeSet<PoolInstanceId>>,
+    interned: PoolIds,
+    adapter_pools: BTreeMap<AdapterInstanceId, Owners>,
     active_discovery: BTreeMap<DiscoveryOwnerKey, DiscoveryOwnerId>,
     discovery: BTreeMap<DiscoveryOwnerId, DiscoveryOwnership>,
     adapter_discovery: BTreeMap<AdapterInstanceId, BTreeSet<DiscoveryOwnerId>>,
-    address_pools: BTreeMap<Address, BTreeSet<PoolInstanceId>>,
-    whole_account_pools: BTreeMap<Address, BTreeSet<PoolInstanceId>>,
-    slot_pools: BTreeMap<StateSlot, BTreeSet<PoolInstanceId>>,
-    emitter_pools: BTreeMap<Address, BTreeSet<PoolInstanceId>>,
+    address_pools: BTreeMap<Address, Owners>,
+    whole_account_pools: BTreeMap<Address, Owners>,
+    slot_pools: BTreeMap<StateSlot, Owners>,
+    emitter_pools: BTreeMap<Address, Owners>,
     owner_work: BTreeMap<RuntimeOwnerId, BTreeSet<RuntimeWorkId>>,
     resync_owners: HashMap<ResyncId, PoolInstanceId>,
     pool_resyncs: BTreeMap<PoolInstanceId, Vec<ResyncId>>,
@@ -415,23 +510,9 @@ impl AmmOwnershipIndex {
             .insert(instance.key().clone(), instance.clone());
         self.handler_pools
             .insert(ownership.handler.clone(), instance.clone());
-        insert_owner(
-            &mut self.adapter_pools,
-            ownership.adapter.clone(),
-            instance.clone(),
-        );
-        for address in ownership.dependencies.associated_addresses() {
-            insert_owner(&mut self.address_pools, *address, instance.clone());
-        }
-        for address in ownership.dependencies.whole_accounts() {
-            insert_owner(&mut self.whole_account_pools, *address, instance.clone());
-        }
-        for slot in ownership.dependencies.slots() {
-            insert_owner(&mut self.slot_pools, *slot, instance.clone());
-        }
-        for emitter in &ownership.event_emitters {
-            insert_owner(&mut self.emitter_pools, *emitter, instance.clone());
-        }
+        let idx = self.interned.intern(&instance);
+        insert_owner(&mut self.adapter_pools, ownership.adapter.clone(), idx);
+        self.index_resources(&ownership, idx);
         self.pools.insert(instance, ownership);
         Ok(())
     }
@@ -458,30 +539,12 @@ impl AmmOwnershipIndex {
             return Err(AmmOwnershipError::PoolReplacementIdentity(instance));
         }
 
-        for address in previous.dependencies.associated_addresses() {
-            remove_owner(&mut self.address_pools, address, &instance);
-        }
-        for address in previous.dependencies.whole_accounts() {
-            remove_owner(&mut self.whole_account_pools, address, &instance);
-        }
-        for slot in previous.dependencies.slots() {
-            remove_owner(&mut self.slot_pools, slot, &instance);
-        }
-        for emitter in &previous.event_emitters {
-            remove_owner(&mut self.emitter_pools, emitter, &instance);
-        }
-        for address in ownership.dependencies.associated_addresses() {
-            insert_owner(&mut self.address_pools, *address, instance.clone());
-        }
-        for address in ownership.dependencies.whole_accounts() {
-            insert_owner(&mut self.whole_account_pools, *address, instance.clone());
-        }
-        for slot in ownership.dependencies.slots() {
-            insert_owner(&mut self.slot_pools, *slot, instance.clone());
-        }
-        for emitter in &ownership.event_emitters {
-            insert_owner(&mut self.emitter_pools, *emitter, instance.clone());
-        }
+        let idx = self
+            .interned
+            .get(&instance)
+            .ok_or_else(|| AmmOwnershipError::UnknownPool(instance.clone()))?;
+        self.unindex_resources(&previous, idx);
+        self.index_resources(&ownership, idx);
         self.pools.insert(instance, ownership);
         Ok(previous)
     }
@@ -557,7 +620,7 @@ impl AmmOwnershipIndex {
 
     /// Canonically ordered pools depending on an adapter instance.
     pub fn pools_for_adapter(&self, adapter: &AdapterInstanceId) -> Vec<PoolInstanceId> {
-        owners(&self.adapter_pools, adapter)
+        self.interned.resolve(self.adapter_pools.get(adapter))
     }
 
     /// Canonically ordered discovery owners targeting an adapter generation.
@@ -572,21 +635,19 @@ impl AmmOwnershipIndex {
 
     /// Canonically ordered pools associated with an address.
     pub fn pools_for_address(&self, address: Address) -> Vec<PoolInstanceId> {
-        owners(&self.address_pools, &address)
+        self.interned.resolve(self.address_pools.get(&address))
     }
 
     /// Canonically ordered pools covering one exact slot.
     pub fn pools_for_slot(&self, slot: StateSlot) -> Vec<PoolInstanceId> {
-        let mut pools = self.slot_pools.get(&slot).cloned().unwrap_or_default();
-        if let Some(whole) = self.whole_account_pools.get(&slot.address) {
-            pools.extend(whole.iter().cloned());
-        }
-        pools.into_iter().collect()
+        let exact = self.slot_pools.get(&slot);
+        let whole = self.whole_account_pools.get(&slot.address);
+        self.interned.resolve(exact.into_iter().chain(whole))
     }
 
     /// Canonically ordered pools consuming logs from an emitter.
     pub fn pools_for_emitter(&self, emitter: Address) -> Vec<PoolInstanceId> {
-        owners(&self.emitter_pools, &emitter)
+        self.interned.resolve(self.emitter_pools.get(&emitter))
     }
 
     /// Canonically ordered active pool instances.
@@ -676,18 +737,10 @@ impl AmmOwnershipIndex {
             self.active_pools.remove(pool.key());
         }
         self.handler_pools.remove(&ownership.handler);
-        remove_owner(&mut self.adapter_pools, &ownership.adapter, pool);
-        for address in ownership.dependencies.associated_addresses() {
-            remove_owner(&mut self.address_pools, address, pool);
-        }
-        for address in ownership.dependencies.whole_accounts() {
-            remove_owner(&mut self.whole_account_pools, address, pool);
-        }
-        for slot in ownership.dependencies.slots() {
-            remove_owner(&mut self.slot_pools, slot, pool);
-        }
-        for emitter in &ownership.event_emitters {
-            remove_owner(&mut self.emitter_pools, emitter, pool);
+        if let Some(idx) = self.interned.get(pool) {
+            remove_owner(&mut self.adapter_pools, &ownership.adapter, idx);
+            self.unindex_resources(&ownership, idx);
+            self.interned.release(pool);
         }
 
         let owner = RuntimeOwnerId::Pool(pool.clone());
@@ -727,10 +780,7 @@ impl AmmOwnershipIndex {
         &mut self,
         adapter: &AdapterInstanceId,
     ) -> Result<bool, AmmOwnershipError> {
-        if self
-            .adapter_pools
-            .get(adapter)
-            .is_some_and(|pools| !pools.is_empty())
+        if self.adapter_pools.contains_key(adapter)
             || self
                 .adapter_discovery
                 .get(adapter)
@@ -752,6 +802,36 @@ impl AmmOwnershipIndex {
         self.owner_work
             .remove(&RuntimeOwnerId::Adapter(adapter.clone()));
         true
+    }
+
+    fn index_resources(&mut self, ownership: &PoolOwnership, pool: PoolIdx) {
+        for address in ownership.dependencies.associated_addresses() {
+            insert_owner(&mut self.address_pools, *address, pool);
+        }
+        for address in ownership.dependencies.whole_accounts() {
+            insert_owner(&mut self.whole_account_pools, *address, pool);
+        }
+        for slot in ownership.dependencies.slots() {
+            insert_owner(&mut self.slot_pools, *slot, pool);
+        }
+        for emitter in &ownership.event_emitters {
+            insert_owner(&mut self.emitter_pools, *emitter, pool);
+        }
+    }
+
+    fn unindex_resources(&mut self, ownership: &PoolOwnership, pool: PoolIdx) {
+        for address in ownership.dependencies.associated_addresses() {
+            remove_owner(&mut self.address_pools, address, pool);
+        }
+        for address in ownership.dependencies.whole_accounts() {
+            remove_owner(&mut self.whole_account_pools, address, pool);
+        }
+        for slot in ownership.dependencies.slots() {
+            remove_owner(&mut self.slot_pools, slot, pool);
+        }
+        for emitter in &ownership.event_emitters {
+            remove_owner(&mut self.emitter_pools, emitter, pool);
+        }
     }
 
     fn validate_owner(&self, owner: &RuntimeOwnerId) -> Result<(), AmmOwnershipError> {
@@ -788,24 +868,17 @@ fn remove_discovery_owner(
     }
 }
 
-fn insert_owner<K: Ord>(
-    index: &mut BTreeMap<K, BTreeSet<PoolInstanceId>>,
-    key: K,
-    pool: PoolInstanceId,
-) {
-    index.entry(key).or_default().insert(pool);
+fn insert_owner<K: Ord>(index: &mut BTreeMap<K, Owners>, key: K, pool: PoolIdx) {
+    match index.entry(key) {
+        btree_map::Entry::Vacant(entry) => {
+            entry.insert(Owners::One(pool));
+        }
+        btree_map::Entry::Occupied(mut entry) => entry.get_mut().insert(pool),
+    }
 }
 
-fn remove_owner<K: Ord>(
-    index: &mut BTreeMap<K, BTreeSet<PoolInstanceId>>,
-    key: &K,
-    pool: &PoolInstanceId,
-) {
-    let Some(owners) = index.get_mut(key) else {
-        return;
-    };
-    owners.remove(pool);
-    if owners.is_empty() {
+fn remove_owner<K: Ord>(index: &mut BTreeMap<K, Owners>, key: &K, pool: PoolIdx) {
+    if index.get_mut(key).is_some_and(|owners| owners.remove(pool)) {
         index.remove(key);
     }
 }
@@ -819,4 +892,99 @@ fn owners<K: Ord, V: Ord + Clone>(index: &BTreeMap<K, BTreeSet<V>>, key: &K) -> 
 
 fn sort_resyncs(resyncs: &mut [ResyncId]) {
     resyncs.sort_by_cached_key(|id| format!("{id:?}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::{CustomPoolKey, ProtocolId};
+
+    const PROTOCOL: ProtocolId = ProtocolId::Custom("owners-test");
+
+    fn adapter() -> AdapterInstanceId {
+        AdapterInstanceId::new(AdapterKey::new(PROTOCOL, []), AdapterGeneration::new(0))
+    }
+
+    fn pool(byte: u8) -> PoolInstanceId {
+        let key = PoolKey::Custom(CustomPoolKey::Address {
+            protocol: "owners-test",
+            address: Address::repeat_byte(byte),
+        });
+        PoolInstanceId::new(key, PoolGeneration::new(0))
+    }
+
+    fn slot(value: u64) -> StateSlot {
+        StateSlot::new(Address::repeat_byte(0xaa), U256::from(value))
+    }
+
+    fn ownership(byte: u8, slots: impl IntoIterator<Item = StateSlot>) -> PoolOwnership {
+        let dependencies = PoolStateDependencies::default().with_slots(slots);
+        PoolOwnership::new(pool(byte), adapter(), dependencies, []).unwrap()
+    }
+
+    fn index(ownerships: impl IntoIterator<Item = PoolOwnership>) -> AmmOwnershipIndex {
+        let mut index = AmmOwnershipIndex::default();
+        index.insert_adapter(adapter()).unwrap();
+        ownerships
+            .into_iter()
+            .for_each(|ownership| index.insert_pool(ownership).unwrap());
+        index
+    }
+
+    #[test]
+    fn slot_owners_move_between_one_many_and_absent() {
+        let mut index = index([ownership(1, [slot(1)])]);
+        assert!(matches!(index.slot_pools[&slot(1)], Owners::One(_)));
+
+        index.insert_pool(ownership(2, [slot(1)])).unwrap();
+        assert!(matches!(index.slot_pools[&slot(1)], Owners::Many(_)));
+        assert_eq!(index.pools_for_slot(slot(1)), vec![pool(1), pool(2)]);
+
+        index.remove_pool(&pool(1)).unwrap();
+        assert!(matches!(index.slot_pools[&slot(1)], Owners::One(_)));
+        assert_eq!(index.pools_for_slot(slot(1)), vec![pool(2)]);
+
+        index.remove_pool(&pool(2)).unwrap();
+        assert!(!index.slot_pools.contains_key(&slot(1)));
+        assert!(index.pools_for_slot(slot(1)).is_empty());
+    }
+
+    #[test]
+    fn replacing_a_pool_moves_only_its_own_slots() {
+        let mut index = index([ownership(1, [slot(1)]), ownership(2, [slot(1)])]);
+
+        index.replace_pool(ownership(1, [slot(2)])).unwrap();
+        index.replace_pool(ownership(1, [slot(2)])).unwrap();
+
+        assert!(matches!(index.slot_pools[&slot(1)], Owners::One(_)));
+        assert!(matches!(index.slot_pools[&slot(2)], Owners::One(_)));
+        assert_eq!(index.pools_for_slot(slot(1)), vec![pool(2)]);
+        assert_eq!(index.pools_for_slot(slot(2)), vec![pool(1)]);
+    }
+
+    #[test]
+    fn owners_stay_in_pool_order_without_duplicates_across_reused_ids() {
+        let mut index = index([ownership(3, [slot(1)]), ownership(2, [slot(1)])]);
+        index.remove_pool(&pool(3)).unwrap();
+        index.insert_pool(ownership(1, [slot(1), slot(1)])).unwrap();
+        index.insert_pool(ownership(4, [slot(1)])).unwrap();
+
+        // Pool 1 now holds the id pool 3 released, and also covers the slot's whole account.
+        let whole = PoolStateDependencies::default()
+            .with_slots([slot(1)])
+            .with_whole_accounts([Address::repeat_byte(0xaa)]);
+        index
+            .replace_pool(PoolOwnership::new(pool(1), adapter(), whole, []).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            index.pools_for_slot(slot(1)),
+            vec![pool(1), pool(2), pool(4)]
+        );
+        assert_eq!(
+            index.pools_for_adapter(&adapter()),
+            vec![pool(1), pool(2), pool(4)]
+        );
+        assert_eq!(index.interned.ids.len(), 3);
+    }
 }
