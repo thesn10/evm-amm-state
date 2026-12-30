@@ -1563,6 +1563,7 @@ where
         DiscoverBlocks::default().at(baseline),
         pool.key.clone(),
         None,
+        false,
     );
     prepare_resumable_pool(
         registry,

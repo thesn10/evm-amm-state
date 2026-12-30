@@ -29,6 +29,7 @@ pub(super) struct Chain {
     blocks: HashMap<B256, (Header, U256)>,
     accounts: HashMap<Address, (U256, Bytes)>,
     log: Arc<Mutex<Vec<(String, String)>>>,
+    access_list: Option<Value>,
 }
 
 impl Chain {
@@ -40,7 +41,14 @@ impl Chain {
             blocks,
             accounts,
             log: Arc::default(),
+            access_list: None,
         }
+    }
+
+    /// Answers `eth_createAccessList` with `items`; without it the method is unsupported.
+    pub(super) fn with_access_list(mut self, items: Value) -> Self {
+        self.access_list = Some(json!({"accessList": items, "gasUsed": "0x5208"}));
+        self
     }
 
     pub(super) fn provider(&self) -> RootProvider<AnyNetwork> {
@@ -91,6 +99,7 @@ impl Chain {
             "eth_getCode" => Some(json!(self.account(&params[0]).1)),
             "eth_getStorageAt" => Some(json!(B256::from(self.value_at(&params[2])))),
             "eth_call" => Some(json!(self.call(params))),
+            "eth_createAccessList" => self.access_list.clone(),
             _ => None,
         }
     }

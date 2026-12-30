@@ -117,6 +117,7 @@ pub struct AmmColdStartWorkerConfig {
     max_concurrency: usize,
     storage_batch_config: StorageBatchConfig,
     storage_fetch_strategy: StorageFetchStrategy,
+    use_create_access_list: bool,
 }
 
 impl Default for AmmColdStartWorkerConfig {
@@ -126,6 +127,7 @@ impl Default for AmmColdStartWorkerConfig {
             max_concurrency: 8,
             storage_batch_config: StorageBatchConfig::default(),
             storage_fetch_strategy: StorageFetchStrategy::default(),
+            use_create_access_list: false,
         }
     }
 }
@@ -157,6 +159,13 @@ impl AmmColdStartWorkerConfig {
         self
     }
 
+    /// Preload the keys named by `eth_createAccessList` before discovering a pool
+    /// that the worker's memory does not know.
+    pub const fn with_use_create_access_list(mut self, enabled: bool) -> Self {
+        self.use_create_access_list = enabled;
+        self
+    }
+
     /// Shared accepted-job capacity.
     pub const fn queue_capacity(self) -> usize {
         self.queue_capacity
@@ -175,6 +184,11 @@ impl AmmColdStartWorkerConfig {
     /// Storage extraction strategy used by every worker fetch path.
     pub const fn storage_fetch_strategy(self) -> StorageFetchStrategy {
         self.storage_fetch_strategy
+    }
+
+    /// Whether unknown pools are preloaded through `eth_createAccessList`.
+    pub const fn use_create_access_list(self) -> bool {
+        self.use_create_access_list
     }
 }
 
@@ -1048,6 +1062,7 @@ where
                         shared.blocks.at(baseline),
                         job.registration.key.clone(),
                         shared.memory.clone(),
+                        config.use_create_access_list,
                     );
                     let base = Arc::new(PreparedSnapshotState::new(started.cache_snapshot()));
                     match PreparedPoolJob::new(

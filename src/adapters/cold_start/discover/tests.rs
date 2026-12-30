@@ -83,7 +83,23 @@ fn fetcher(
     memory: Option<Arc<Memory>>,
 ) -> DiscoverRoundFetcher {
     let memory = memory.map(|memory| memory as Arc<dyn ColdStartMemory>);
-    DiscoverRoundFetcher::from_provider(Arc::new(chain.provider()), Arc::clone(block), pool, memory)
+    let provider = Arc::new(chain.provider());
+    DiscoverRoundFetcher::from_provider(provider, Arc::clone(block), pool, memory, false)
+}
+
+/// Like [`fetcher`], with access lists enabled.
+fn listing_fetcher(chain: &Chain, memory: Option<Arc<Memory>>) -> DiscoverRoundFetcher {
+    let block = DiscoverBlocks::default().at(point(500));
+    let provider = Arc::new(chain.provider());
+    let memory = memory.map(|memory| memory as Arc<dyn ColdStartMemory>);
+    DiscoverRoundFetcher::from_provider(provider, block, pool(1), memory, true)
+}
+
+fn access_list() -> serde_json::Value {
+    serde_json::json!([
+        {"address": VAULT, "storageKeys": [B256::ZERO]},
+        {"address": MANAGER, "storageKeys": []},
+    ])
 }
 
 fn round(fetcher: &DiscoverRoundFetcher, number: u64) -> DiscoverRoundOutput {
@@ -189,6 +205,44 @@ async fn a_wrong_code_hint_never_reaches_the_fork() {
     assert_eq!(memory.code(hash), Some(VAULT_CODE));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_pool_preloads_its_access_list_once() {
+    let chain = chain().with_access_list(access_list());
+    let fetcher = listing_fetcher(&chain, None);
+
+    let output = round(&fetcher, 500);
+    round(&fetcher, 500);
+
+    assert_eq!(returned(&output), U256::from(1_700_000_500 + 7));
+    assert_eq!(chain.count("eth_createAccessList"), 1);
+    assert_eq!(chain.count("eth_getStorageAt"), 0);
+    for address in [VAULT, MANAGER] {
+        assert_eq!(chain.count_for("eth_getBalance", address), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recalled_pool_asks_for_no_access_list() {
+    let chain = chain().with_access_list(access_list());
+    let memory = Arc::new(Memory::default());
+    memory.remember(&pool(1), ColdStartPoolHints::default());
+
+    round(&listing_fetcher(&chain, Some(memory)), 500);
+
+    assert_eq!(chain.count("eth_createAccessList"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_access_list_the_round_reads_by_itself() {
+    let chain = chain();
+
+    let output = round(&listing_fetcher(&chain, None), 500);
+
+    assert_eq!(returned(&output), U256::from(1_700_000_500 + 7));
+    assert_eq!(chain.count("eth_createAccessList"), 1);
+    assert_eq!(chain.count_for("eth_getStorageAt", VAULT), 1);
+}
+
 /// Discovers what [`VAULT`] reads, then verifies those slots.
 struct TestAdapter;
 
@@ -254,7 +308,7 @@ impl AdapterColdStartPlanner for TestPlanner {
 }
 
 /// Cold-starts two pools one after the other through a fresh runtime and worker.
-async fn start_two_pools(chain: &Chain, memory: Arc<Memory>) {
+async fn start_two_pools(chain: &Chain, memory: Arc<Memory>, list: bool) {
     let provider = chain.provider();
     let mut cache = EvmCache::new(Arc::new(provider.clone())).await;
     cache.advance_block(&header(500)).unwrap();
@@ -267,7 +321,9 @@ async fn start_two_pools(chain: &Chain, memory: Arc<Memory>) {
         AmmRuntimeConfig::default(),
     )
     .unwrap();
-    let config = AmmColdStartWorkerConfig::default().with_max_concurrency(1);
+    let config = AmmColdStartWorkerConfig::default()
+        .with_max_concurrency(1)
+        .with_use_create_access_list(list);
     let _worker = runtime
         .attach_cold_start_worker_with_memory(provider, config, Some(memory))
         .await
@@ -300,7 +356,7 @@ async fn a_worker_learns_in_one_start_and_saves_reads_in_the_next() {
                 ..ColdStartPoolHints::default()
             };
             memory.remember(&pool(1), stale);
-            start_two_pools(&chain, Arc::clone(&memory)).await;
+            start_two_pools(&chain, Arc::clone(&memory), false).await;
             assert_eq!(chain.count("eth_getBlockByHash"), 1);
             assert_eq!(chain.count("eth_chainId"), 0);
             assert_eq!(chain.count_for("eth_getCode", MANAGER), 1);
@@ -316,11 +372,17 @@ async fn a_worker_learns_in_one_start_and_saves_reads_in_the_next() {
             }
 
             // With knowledge: discovery reads no code and no single slot
-            start_two_pools(&chain, Arc::clone(&memory)).await;
+            start_two_pools(&chain, Arc::clone(&memory), false).await;
             assert_eq!(chain.count_for("eth_getCode", MANAGER), 0);
             assert_eq!(chain.count_for("eth_getCode", VAULT), 0);
             assert_eq!(chain.count_for("eth_getBalance", VAULT), 0);
             assert_eq!(chain.count("eth_getStorageAt"), 2, "verify reads only");
+            assert_eq!(chain.count("eth_createAccessList"), 0);
+
+            // Switched on, the worker asks for unknown pools only
+            chain.clear_log();
+            start_two_pools(&chain, Arc::default(), true).await;
+            assert_eq!(chain.count("eth_createAccessList"), 2);
         })
         .await;
 }

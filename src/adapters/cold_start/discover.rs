@@ -24,6 +24,7 @@ use crate::adapters::PoolKey;
 use crate::alloy_eips::BlockId;
 use crate::alloy_network::{AnyNetwork, AnyRpcHeader};
 use crate::alloy_provider::Provider;
+use crate::alloy_rpc_types_eth::TransactionRequest;
 
 /// Output of one background `accounts` + `discover` round.
 pub(crate) struct DiscoverRoundOutput {
@@ -65,12 +66,13 @@ impl DiscoverRoundFetcher {
         }
     }
 
-    /// Discovers `pool` on `block`, preloading what `memory` recalls before the first round.
+    /// Discovers `pool` on `block`, preloading recalled keys, or else listed ones if enabled.
     pub(crate) fn from_provider<P>(
         provider: Arc<P>,
         block: Arc<DiscoverBlock>,
         pool: PoolKey,
         memory: Option<Arc<dyn ColdStartMemory>>,
+        use_create_access_list: bool,
     ) -> Self
     where
         P: Provider<AnyNetwork> + Send + Sync + 'static,
@@ -82,11 +84,17 @@ impl DiscoverRoundFetcher {
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let fork = block.fork(&provider).await?;
-                    if !preloaded.swap(true, Ordering::Relaxed)
-                        && let Some(memory) = memory
-                        && let Some(hints) = memory.recall(&pool)
-                    {
-                        preload(provider.as_ref(), baseline, &fork.db, hints, memory).await;
+                    // Warm the fork once, at the first round that has something to go by
+                    if !preloaded.load(Ordering::Relaxed) {
+                        let mut hints = memory.and_then(|memory| memory.recall(&pool));
+                        if hints.is_none() && use_create_access_list && !calls.is_empty() {
+                            let provider = provider.as_ref();
+                            hints = Some(listed_keys(provider, baseline, accounts, calls).await);
+                        }
+                        if let Some(hints) = hints {
+                            preloaded.store(true, Ordering::Relaxed);
+                            preload(provider.as_ref(), baseline, &fork.db, hints, memory).await;
+                        }
                     }
 
                     execute_discover_round(fork, baseline, accounts, calls, memory).await
@@ -209,13 +217,62 @@ where
     }
 }
 
+/// The keys the provider says `calls` read; a failed list only leaves its keys out.
+async fn listed_keys<P>(
+    provider: &P,
+    baseline: AmmStatePoint,
+    accounts: &[Address],
+    calls: &[ColdStartCall],
+) -> ColdStartPoolHints
+where
+    P: Provider<AnyNetwork>,
+{
+    let lists = futures::future::join_all(calls.iter().map(|call| async move {
+        let request = TransactionRequest::default()
+            .from(call.from)
+            .to(call.to)
+            .input(call.calldata.clone().into());
+        let listed = provider
+            .create_access_list(&request.into())
+            .block_id(block_id(baseline))
+            .await;
+
+        listed.ok()
+    }))
+    .await;
+
+    // A reverted call still names what it read up to the revert
+    let items: Vec<_> = lists
+        .into_iter()
+        .flatten()
+        .flat_map(|list| list.access_list.0)
+        .collect();
+    let targets = calls.iter().map(|call| call.to);
+    let listed = items.iter().map(|item| item.address);
+    let slots = items.iter().flat_map(|item| {
+        let keys = item.storage_keys.iter();
+        keys.map(|key| (item.address, U256::from_be_bytes(key.0)))
+    });
+
+    ColdStartPoolHints {
+        accounts: accounts
+            .iter()
+            .copied()
+            .chain(targets)
+            .chain(listed)
+            .collect(),
+        slots: slots.collect(),
+        ..ColdStartPoolHints::default()
+    }
+}
+
 /// Reads the hinted keys missing in `db` in bulk; a failed read is left to the round itself.
 async fn preload<P>(
     provider: &P,
     baseline: AmmStatePoint,
     db: &BlockchainDb,
     hints: ColdStartPoolHints,
-    memory: &dyn ColdStartMemory,
+    memory: Option<&dyn ColdStartMemory>,
 ) where
     P: Provider<AnyNetwork>,
 {
@@ -231,7 +288,7 @@ async fn preload_accounts<P>(
     block: BlockId,
     db: &BlockchainDb,
     accounts: Vec<Address>,
-    memory: &dyn ColdStartMemory,
+    memory: Option<&dyn ColdStartMemory>,
 ) where
     P: Provider<AnyNetwork>,
 {
@@ -266,7 +323,7 @@ async fn verified_account<P>(
     block: BlockId,
     address: Address,
     sample: AccountFieldsSample,
-    memory: &dyn ColdStartMemory,
+    memory: Option<&dyn ColdStartMemory>,
 ) -> Option<AccountInfo>
 where
     P: Provider<AnyNetwork>,
@@ -276,7 +333,7 @@ where
         // Without balance and code only the nonce, which the sample lacks, makes it exist.
         KECCAK256_EMPTY if sample.balance.is_zero() => return None,
         KECCAK256_EMPTY => Bytes::new(),
-        hash => fetch_verified_code(provider, address, hash, block, Some(memory))
+        hash => fetch_verified_code(provider, address, hash, block, memory)
             .await
             .ok()?,
     };
