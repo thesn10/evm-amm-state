@@ -1338,6 +1338,7 @@ impl AmmRuntime {
             scheduled_discovery: BTreeMap::new(),
             scheduled_followups: BTreeMap::new(),
             pending_pool_followup: BTreeMap::new(),
+            failed_repairs: BTreeSet::new(),
             pending_followup_intents: BTreeMap::new(),
             pending_pool_work: BTreeMap::new(),
             registration_evidence,
@@ -2570,6 +2571,8 @@ struct AmmRuntimeActor {
     scheduled_discovery: BTreeMap<RuntimeWorkId, AmmScheduledDiscoveryWork>,
     scheduled_followups: BTreeMap<RuntimeWorkId, AmmScheduledFollowUpWork>,
     pending_pool_followup: BTreeMap<super::PoolInstanceId, RuntimeWorkId>,
+    /// Pools whose repair failed for good: reported, and not reloaded on their own.
+    failed_repairs: BTreeSet<super::PoolInstanceId>,
     pending_followup_intents: BTreeMap<super::PoolInstanceId, AmmPendingFollowUpIntent>,
     pending_pool_work: BTreeMap<PoolKey, RuntimeWorkId>,
     registration_evidence: BTreeMap<super::PoolInstanceId, RegistrationEvidenceSet>,
@@ -4451,6 +4454,15 @@ impl AmmRuntimeActor {
                 policy,
                 after_slots: Vec::new(),
             },
+            // The cached state is gone or unreliable, so only a full reload restores the pool
+            RepairAction::PurgeStorage(_)
+            | RepairAction::PurgeSlots { .. }
+            | RepairAction::V3TickRange { .. }
+            | RepairAction::V3Incremental { .. }
+            | RepairAction::V3Full { .. } => AmmFollowUpTask::Refresh {
+                policy: super::ColdStartPolicy::Eager,
+                after_slots: Vec::new(),
+            },
             RepairAction::VerifySlots(mut slots) => {
                 slots.sort_unstable();
                 slots.dedup();
@@ -4466,10 +4478,10 @@ impl AmmRuntimeActor {
                     "repair pool key does not match its generation".to_owned(),
                 ));
             }
-            other => {
-                return Err(AmmRuntimeCommandError::UnsupportedFollowUp(format!(
-                    "required action {other:?} is not a background repair target"
-                )));
+            RepairAction::None => {
+                return Err(AmmRuntimeCommandError::UnsupportedFollowUp(
+                    "no repair action".to_owned(),
+                ));
             }
         };
         self.queue_followup(pool, AmmWorkClass::Repair, AmmWorkKind::Repair, task)
@@ -4581,6 +4593,43 @@ impl AmmRuntimeActor {
         }
     }
 
+    fn retain_reload(&mut self, pool: super::PoolInstanceId) {
+        let repair = RepairAction::ColdStart {
+            pool: pool.key().clone(),
+            policy: super::ColdStartPolicy::Eager,
+        };
+        self.retain_followup_intent(pool, AmmPendingFollowUpIntent::Repair(repair));
+    }
+
+    /// Reload every degraded pool of `pools` that no repair covers and whose repair never failed.
+    fn reload_orphaned(&mut self, pools: Vec<super::PoolInstanceId>) {
+        let orphaned = pools
+            .into_iter()
+            .filter(|pool| {
+                self.engine
+                    .registry()
+                    .pool(pool.key())
+                    .is_some_and(|registration| registration.status == super::PoolStatus::Degraded)
+            })
+            .filter(|pool| !self.has_repair(pool) && !self.failed_repairs.contains(pool))
+            .collect::<Vec<_>>();
+
+        orphaned
+            .into_iter()
+            .for_each(|pool| self.retain_reload(pool));
+    }
+
+    fn has_repair(&self, pool: &super::PoolInstanceId) -> bool {
+        matches!(
+            self.pending_followup_intents.get(pool),
+            Some(AmmPendingFollowUpIntent::Repair(_))
+        ) || self
+            .pending_pool_followup
+            .get(pool)
+            .and_then(|work| self.scheduled_followups.get(work))
+            .is_some_and(|scheduled| scheduled.kind == AmmWorkKind::Repair)
+    }
+
     fn drain_followup_intents(&mut self) {
         if self.cold_start_worker.is_none() {
             return;
@@ -4620,10 +4669,18 @@ impl AmmRuntimeActor {
                     }
                 }
                 Err(AmmRuntimeCommandError::PoolAlreadyScheduled(_)) => {}
-                Err(AmmRuntimeCommandError::StalePoolInstance { .. })
-                | Err(AmmRuntimeCommandError::UnsupportedFollowUp(_)) => {
+                Err(AmmRuntimeCommandError::StalePoolInstance { .. }) => {
                     self.pending_followup_intents.remove(&pool);
                     self.repair_pause.forget(&pool);
+                }
+                Err(AmmRuntimeCommandError::UnsupportedFollowUp(reason)) => {
+                    self.pending_followup_intents.remove(&pool);
+                    self.repair_pause.forget(&pool);
+                    // Only an exhausted event sequence fails, which every commit reports itself
+                    let _ = self.publish_runtime_events(vec![AmmRuntimeEventKind::RepairDropped {
+                        pool,
+                        reason,
+                    }]);
                 }
                 Err(_) => {}
             }
@@ -5626,6 +5683,9 @@ impl AmmRuntimeActor {
         }
         self.scheduled_followups.remove(work);
         self.pending_pool_followup.remove(&scheduled.pool);
+        if scheduled.kind == AmmWorkKind::Repair {
+            self.failed_repairs.remove(&scheduled.pool);
+        }
         self.pending_lifecycles.remove(&scheduled.pool);
         self.active_work.remove(work);
         self.engine.ownership_mut().untrack_work(work);
@@ -5712,6 +5772,7 @@ impl AmmRuntimeActor {
                 (scheduled.pool.clone(), intent)
             });
             self.next_event_sequence(if repair { 2 } else { 1 })?;
+            let failed_pool = scheduled.pool.clone();
             if scheduled.queued {
                 self.adjust_queue_depth(scheduled.class, -1);
             }
@@ -5733,6 +5794,9 @@ impl AmmRuntimeActor {
                 message: error.to_string(),
             });
             self.publish_runtime_events(events)?;
+            if repair && retry.is_none() {
+                self.failed_repairs.insert(failed_pool);
+            }
             if let Some((pool, intent)) = retry {
                 if !superseded {
                     self.repair_waiting_for_canonical
@@ -7195,17 +7259,16 @@ impl AmmRuntimeActor {
         }
         self.drain_factory_candidates();
         for pool in reload.pools {
-            let repair = RepairAction::ColdStart {
-                pool: pool.key().clone(),
-                policy: super::ColdStartPolicy::Eager,
-            };
-            self.retain_followup_intent(pool, AmmPendingFollowUpIntent::Repair(repair));
+            self.retain_reload(pool);
         }
         for repair in pending_repairs {
             self.retain_followup_intent(
                 repair.pool().clone(),
                 AmmPendingFollowUpIntent::Repair(repair.action().clone()),
             );
+        }
+        if self.engine.degraded_pool_count() > 0 {
+            self.reload_orphaned(self.engine.ownership().pools().cloned().collect());
         }
         self.drain_followup_intents();
         // Unexpected speculative reads extend learned manifests without

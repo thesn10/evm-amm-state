@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- No pool stays `Degraded` without a repair or a reported failure: a purge or V3
+  re-warm repair reloads the pool (it was dropped silently), and each block
+  reloads degraded pools that no repair covers, unless their repair failed for
+  good. A repair that cannot be scheduled is reported as the new
+  `AmmRuntimeEventKind::RepairDropped`.
 - Background discover rounds share one fork backend per base block: the block
   header is read once per block and `eth_chainId` never, and pools of the same
   block reuse each other's accounts and slots. A round whose block header cannot

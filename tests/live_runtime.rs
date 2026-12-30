@@ -9,6 +9,9 @@ mod diagnostics;
 #[path = "live_runtime/reorg.rs"]
 mod reorg;
 
+#[path = "live_runtime/degraded_repair.rs"]
+mod degraded_repair;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};

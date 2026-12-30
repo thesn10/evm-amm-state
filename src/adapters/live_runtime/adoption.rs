@@ -2,9 +2,7 @@
 
 use super::super::ownership::StateSlot;
 use super::super::subscriber_driver::{AmmLoadedOwner, SubscriberTransaction};
-use super::super::{
-    AmmPendingRepair, AmmPoolReactiveHandler, ColdStartPolicy, PoolInstanceId, PoolStatus,
-};
+use super::super::{AmmPendingRepair, AmmPoolReactiveHandler, PoolInstanceId, PoolStatus};
 use super::adoption_queue::AmmAdoptionFailure;
 use super::*;
 use evm_fork_cache::PreparedAccountPatch;
@@ -383,35 +381,18 @@ impl AmmRuntimeActor {
         for pool in package {
             self.finish_adoption(pool)?;
         }
-        let mut unrepaired = self.degraded_pools(&added);
         for repair in repairs {
-            unrepaired.remove(repair.pool());
             self.retain_followup_intent(
                 repair.pool().clone(),
                 AmmPendingFollowUpIntent::Repair(repair.action().clone()),
             );
         }
-        for instance in added {
-            if reload.contains(instance.key()) || unrepaired.contains(&instance) {
-                self.retain_followup_intent(
-                    instance.clone(),
-                    AmmPendingFollowUpIntent::Repair(RepairAction::ColdStart {
-                        pool: instance.key().clone(),
-                        policy: ColdStartPolicy::Eager,
-                    }),
-                );
-            }
+        for instance in added.iter().filter(|pool| reload.contains(pool.key())) {
+            self.retain_reload(instance.clone());
         }
+        self.reload_orphaned(added);
         self.drain_followup_intents();
         Ok(())
-    }
-
-    fn degraded_pools(&self, pools: &[PoolInstanceId]) -> BTreeSet<PoolInstanceId> {
-        pools
-            .iter()
-            .filter(|pool| self.pool_status(pool.key()) == Some(PoolStatus::Degraded))
-            .cloned()
-            .collect()
     }
 
     fn pool_status(&self, key: &PoolKey) -> Option<PoolStatus> {

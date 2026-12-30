@@ -2505,6 +2505,8 @@ impl RepairAction {
             }
             (_, cold_start @ RepairAction::ColdStart { .. })
             | (cold_start @ RepairAction::ColdStart { .. }, _) => cold_start,
+            // A slot resync cannot restore purged state
+            (invalidating, RepairAction::VerifySlots(_)) => invalidating,
             (_, other) => other,
         }
     }
@@ -3188,5 +3190,19 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains("UniswapV3"), "{rendered}");
         assert!(rendered.contains("Slipstream"), "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod repair_action_tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_resync_does_not_replace_a_purge() {
+        let purge = RepairAction::PurgeStorage(Address::ZERO);
+        let verify = RepairAction::VerifySlots(vec![(Address::ZERO, U256::ZERO)]);
+
+        assert_eq!(purge.clone().combine(verify.clone()), purge);
+        assert_eq!(verify.combine(purge.clone()), purge);
     }
 }

@@ -1606,6 +1606,13 @@ pub enum AmmRuntimeEventKind {
         /// Cancelled work attempt.
         work: RuntimeWorkId,
     },
+    /// A required repair could not be scheduled; a later block reloads a still degraded pool.
+    RepairDropped {
+        /// Pool registration instance.
+        pool: PoolInstanceId,
+        /// Why the repair was not schedulable.
+        reason: String,
+    },
     /// Loaded pools or a block's logs could not be applied.
     DeliveryFailed {
         /// How the provider read failed; `None` when applying the data failed.
@@ -1735,6 +1742,7 @@ impl AmmRuntimeEventKind {
         match self {
             Self::WorkFailed { .. }
             | Self::DeliveryFailed { .. }
+            | Self::RepairDropped { .. }
             | Self::Reorg { .. }
             | Self::Gap { .. }
             | Self::CoverageGap { .. }
