@@ -982,7 +982,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-balancer"
 version = "0.3.0"
-source = "git+https://github.com/thesn10/alloy-transport-balancer?branch=main#08a4dee393661386d14936d11c6b15d8f84d58d7"
+source = "git+https://github.com/thesn10/alloy-transport-balancer?branch=main#259e7e9bcb9760c9ecc7a1a7797b48c80e93716d"
 dependencies = [
  "alloy-json-rpc 1.6.3",
  "alloy-json-rpc 2.6.1",
@@ -2528,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "evm-fork-cache"
 version = "0.4.2-alpha.1"
-source = "git+https://github.com/thesn10/evm-fork-cache?branch=main#49c2dd8cbb2ee34412a7703b6a96f9412d36ac58"
+source = "git+https://github.com/thesn10/evm-fork-cache?branch=main#a26128a75c07fb3814c29626375d7f7ad931de60"
 dependencies = [
  "alloy-consensus 1.6.3",
  "alloy-consensus 2.4.2",
