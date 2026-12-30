@@ -2528,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "evm-fork-cache"
 version = "0.4.2-alpha.1"
-source = "git+https://github.com/thesn10/evm-fork-cache?branch=main#a26128a75c07fb3814c29626375d7f7ad931de60"
+source = "git+https://github.com/thesn10/evm-fork-cache?branch=main#cb6a6e74bf06d5b2dfd67a41dad4daa56c86175d"
 dependencies = [
  "alloy-consensus 1.6.3",
  "alloy-consensus 2.4.2",

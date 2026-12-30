@@ -218,8 +218,10 @@ where
         owners: &[AmmLoadedOwner],
         point: AmmStatePoint,
     ) -> Result<ReactiveInputBatch<Ethereum>, AmmSubscriberDriverError> {
+        let block = state_point_block(point);
+        let options = self.reconcile_options(block);
         self.subscriber
-            .reconcile_interest_owners(epochs, state_point_block(point))
+            .reconcile_interest_owners_with_options(epochs, block, options)
             .await?;
 
         let behind = |block: &BlockRef| {

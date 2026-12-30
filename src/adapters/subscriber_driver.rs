@@ -32,8 +32,8 @@ use evm_fork_cache::reactive::{
     AlloySubscriber, BlockInterest, BlockRef, ChainControl, ChainStatus, EventSubscriber,
     HandlerId, InputSource, PreconfirmationMode, ReactiveContext, ReactiveInput,
     ReactiveInputBatch, ReactiveInputRecord, ReactiveInterest, SubscriberDriverPoll,
-    SubscriberMode, SubscriberOwnerEpoch, SubscriberOwnerError, SubscriberOwnerStart,
-    SubscriberOwnerState,
+    SubscriberMode, SubscriberOwnerEpoch, SubscriberOwnerError, SubscriberOwnerReconcileOptions,
+    SubscriberOwnerStart, SubscriberOwnerState,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -126,6 +126,7 @@ pub struct AmmSubscriberDriverConfig {
     preconfirmation_rejection_policy: AmmPreconfirmationRejectionPolicy,
     canonical_log_source: CanonicalLogSource,
     block_time: Duration,
+    verify_reconcile_target: bool,
     #[cfg(feature = "ingress-timing")]
     input_timing: bool,
     #[cfg(feature = "ingress-timing")]
@@ -140,6 +141,7 @@ impl Default for AmmSubscriberDriverConfig {
             preconfirmation_rejection_policy: AmmPreconfirmationRejectionPolicy::FailDriver,
             canonical_log_source: CanonicalLogSource::default(),
             block_time: Duration::from_secs(12),
+            verify_reconcile_target: false,
             #[cfg(feature = "ingress-timing")]
             input_timing: false,
             #[cfg(feature = "ingress-timing")]
@@ -192,6 +194,20 @@ impl AmmSubscriberDriverConfig {
     /// Configured block time.
     pub const fn block_time(&self) -> Duration {
         self.block_time
+    }
+
+    /// Check the reconcile target and start blocks with the provider every time.
+    ///
+    /// Off by default: a target in the driver's canonical history is only
+    /// checked after the logs, and confirmed start blocks are remembered.
+    pub const fn with_verify_reconcile_target(mut self, enabled: bool) -> Self {
+        self.verify_reconcile_target = enabled;
+        self
+    }
+
+    /// Whether owner reconciliation runs every block check.
+    pub const fn verify_reconcile_target(&self) -> bool {
+        self.verify_reconcile_target
     }
 
     /// Set the bounded subscriber-control capacity.
@@ -1016,6 +1032,7 @@ where
         pause_requests: VecDeque::new(),
         hold: DeliveryHold::default(),
         block_time: config.block_time,
+        verify_reconcile_target: config.verify_reconcile_target,
         head_watch: AmmHeadWatch::new(config.block_time),
     };
     tokio::spawn(actor.run(AmmSubscriberLink(control.commands.downgrade())));
@@ -1072,6 +1089,7 @@ struct AlloyAmmSubscriberDriver<P> {
     pause_requests: VecDeque<PauseRequest>,
     hold: DeliveryHold,
     block_time: Duration,
+    verify_reconcile_target: bool,
     head_watch: AmmHeadWatch,
 }
 
@@ -1398,9 +1416,14 @@ where
             }
         };
         self.held_logs.insert(Some(replacement.clone()), held);
+        let options = self.reconcile_options(block);
         if let Err(error) = self
             .subscriber
-            .reconcile_interest_owners(std::slice::from_ref(&replacement), block)
+            .reconcile_interest_owners_with_options(
+                std::slice::from_ref(&replacement),
+                block,
+                options,
+            )
             .await
         {
             self.abort_staged(std::slice::from_ref(&replacement));
@@ -1534,9 +1557,10 @@ where
     ) -> Result<Vec<SubscriberOwnerEpoch>, AmmSubscriberDriverError> {
         let block = state_point_block(point);
         let epochs = self.stage(plans.iter(), SubscriberOwnerStart::PostBlock(block))?;
+        let options = self.reconcile_options(block);
         if let Err(error) = self
             .subscriber
-            .reconcile_interest_owners(&epochs, block)
+            .reconcile_interest_owners_with_options(&epochs, block, options)
             .await
         {
             self.abort_staged(&epochs);
@@ -2228,6 +2252,15 @@ where
         Ok(descending)
     }
 
+    fn reconcile_options(&self, through: BlockRef) -> SubscriberOwnerReconcileOptions {
+        let skip = !self.verify_reconcile_target;
+        SubscriberOwnerReconcileOptions {
+            target_preverified: skip && self.retains_block(through.number, through.hash),
+            // The driver always subscribes heads, so the subscriber sees reorgs.
+            remember_confirmed_positions: skip,
+        }
+    }
+
     fn retains_block(&self, number: u64, hash: alloy_primitives::B256) -> bool {
         self.canonical_lineage
             .get(&number)
@@ -2618,6 +2651,7 @@ mod tests {
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
                     block_time: Duration::from_secs(12),
+                    verify_reconcile_target: false,
                     head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
                         Duration::from_secs(12),
                     ),
@@ -3165,7 +3199,6 @@ mod tests {
                 reconciliation.push_success(&U256::from(1)); // eth_newFilter
                 reconciliation.push_success(&U256::from(2)); // eth_newFilter
                 let canonical_block: Block = Block::empty(header(501, baseline_header.hash));
-                reconciliation.push_success(&Some(canonical_block.clone()));
                 reconciliation.push_success(&Some(canonical_block));
                 // Factory and pool predicates remain separate (no cross product).
                 reconciliation.push_success(&Vec::<RpcLog>::new());
@@ -3212,6 +3245,7 @@ mod tests {
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
                     block_time: Duration::from_secs(12),
+                    verify_reconcile_target: false,
                     head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
                         Duration::from_secs(12),
                     ),
@@ -3312,6 +3346,7 @@ mod tests {
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
                     block_time: Duration::from_secs(12),
+                    verify_reconcile_target: false,
                     head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
                         Duration::from_secs(12),
                     ),
@@ -3414,6 +3449,7 @@ mod tests {
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
                     block_time: Duration::from_secs(12),
+                    verify_reconcile_target: false,
                     head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
                         Duration::from_secs(12),
                     ),
@@ -3544,6 +3580,7 @@ mod tests {
                     pause_requests: VecDeque::new(),
                     hold: DeliveryHold::default(),
                     block_time: Duration::from_secs(12),
+                    verify_reconcile_target: false,
                     head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(
                         Duration::from_secs(12),
                     ),
@@ -4075,6 +4112,38 @@ mod tests {
             .await
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_target_counts_as_preverified_only_from_the_lineage() -> Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let baseline = header(500, B256::repeat_byte(0x49));
+                let (mut driver, runtime, _) =
+                    subscription_driver(Asserter::new(), baseline).await?;
+                let known = driver.canonical_lineage[&500];
+                let other_hash = BlockRef {
+                    hash: B256::repeat_byte(0x01),
+                    ..known
+                };
+                let unknown = BlockRef {
+                    number: 501,
+                    ..known
+                };
+
+                let options = driver.reconcile_options(known);
+                assert!(options.target_preverified && options.remember_confirmed_positions);
+                assert!(!driver.reconcile_options(other_hash).target_preverified);
+                assert!(!driver.reconcile_options(unknown).target_preverified);
+
+                driver.verify_reconcile_target = true;
+                let options = driver.reconcile_options(known);
+                assert!(!options.target_preverified && !options.remember_confirmed_positions);
+
+                runtime.shutdown().await?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Driver wired for subscription-sourced assembly, attached to a live
     /// runtime, with its counters exposed for assertions.
     #[allow(clippy::type_complexity)]
@@ -4181,6 +4250,7 @@ mod tests {
             pause_requests: VecDeque::new(),
             hold: DeliveryHold::default(),
             block_time: Duration::from_secs(12),
+            verify_reconcile_target: false,
             head_watch: crate::adapters::subscriber_driver::AmmHeadWatch::new(Duration::from_secs(
                 12,
             )),

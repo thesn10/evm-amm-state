@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Owner reconciliation asks the provider for fewer block checks: a target in the
+  driver's canonical history is not checked before its logs, and confirmed start
+  blocks are remembered. `AmmSubscriberDriverConfig::with_verify_reconcile_target(true)`
+  runs every check again.
 - No pool stays `Degraded` without a repair or a reported failure: a purge or V3
   re-warm repair reloads the pool (it was dropped silently), and each block
   reloads degraded pools that no repair covers, unless their repair failed for
