@@ -28,14 +28,10 @@ use alloy_primitives::keccak256;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use evm_fork_cache::CacheError as UpstreamCacheError;
 #[cfg(feature = "live-runtime")]
-use evm_fork_cache::EvmOverlay;
-#[cfg(feature = "live-runtime")]
 use evm_fork_cache::bulk_storage::{
     AccountFieldsSample, fetch_account_fields_bulk, run_storage_program,
 };
 use evm_fork_cache::bulk_storage::{StorageProgram, run_storage_programs};
-#[cfg(feature = "live-runtime")]
-use evm_fork_cache::cache::AccountProof;
 use evm_fork_cache::cache::{CodeSeedState, EvmCache};
 use evm_fork_cache::cold_start::ColdStartConfig;
 #[cfg(feature = "live-runtime")]
@@ -43,13 +39,23 @@ use evm_fork_cache::cold_start::{
     AccountCodeClaim, AccountProofOutcome, AccountProofRoundFetcher, AccountProofRoundRequest,
     PreparedAccountPatch, PreparedAccountValue, StorageRoundFetcher, StorageRoundRequest,
 };
-#[cfg(feature = "live-runtime")]
-use evm_fork_cache::revm::Database as RevmDatabase;
 use std::collections::BTreeSet;
 #[cfg(feature = "live-runtime")]
 use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "live-runtime")]
 use std::sync::Arc;
+
+#[cfg(feature = "live-runtime")]
+mod discover;
+#[cfg(feature = "live-runtime")]
+mod memory;
+
+#[cfg(feature = "live-runtime")]
+pub(crate) use discover::{DiscoverBlocks, DiscoverRoundFetcher};
+#[cfg(feature = "live-runtime")]
+use memory::known_code;
+#[cfg(feature = "live-runtime")]
+pub use memory::{ColdStartMemory, ColdStartPoolHints};
 
 use super::bytecode::AdapterCodeSeed;
 use super::state::UpstreamStateView;
@@ -1136,6 +1142,7 @@ pub(crate) async fn prepare_fast_pool<P>(
     baseline: AmmStatePoint,
     provider: &P,
     account_fetcher: Option<&AccountProofRoundFetcher>,
+    memory: Option<&dyn ColdStartMemory>,
 ) -> Result<Option<AmmPreparedPoolState>, PreparedColdStartError>
 where
     P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork>,
@@ -1181,7 +1188,7 @@ where
     let (fast, external_slots, verified_targets) = tokio::join!(
         fast_fut,
         external_fut,
-        prepare_verified_code_targets(adapter.as_ref(), &pool, baseline, provider),
+        prepare_verified_code_targets(adapter.as_ref(), &pool, baseline, provider, memory),
     );
     let Ok((mut pool, mut entries)) = fast else {
         return Ok(None);
@@ -1307,6 +1314,36 @@ where
     }
 }
 
+/// The code behind a fresh `EXTCODEHASH`: from `memory` if it matches, else from the chain.
+#[cfg(feature = "live-runtime")]
+async fn fetch_verified_code<P>(
+    provider: &P,
+    address: Address,
+    code_hash: B256,
+    block: BlockId,
+    memory: Option<&dyn ColdStartMemory>,
+) -> Result<Bytes, PreparedColdStartError>
+where
+    P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork>,
+{
+    if let Some(code) = known_code(memory, code_hash) {
+        return Ok(code);
+    }
+
+    let code = fetch_code_with_retry(provider, address, block).await?;
+    if code.is_empty() {
+        return Err(PreparedColdStartError::NoRuntimeCode { address });
+    }
+    if keccak256(&code) != code_hash {
+        return Err(PreparedColdStartError::CodeProofMismatch { address });
+    }
+    if let Some(memory) = memory {
+        memory.remember_code(std::slice::from_ref(&code));
+    }
+
+    Ok(code)
+}
+
 /// Build an [`AccountProofRoundFetcher`] backed by `eth_call` (`EXTCODEHASH` +
 /// `BALANCE` via `fetch_account_fields_bulk`) with transient-lag retries, so
 /// code-seed verification never depends on `eth_getProof`.
@@ -1397,6 +1434,7 @@ pub(crate) async fn prepare_verified_code_targets<P>(
     pool: &PoolRegistration,
     baseline: AmmStatePoint,
     provider: &P,
+    memory: Option<&dyn ColdStartMemory>,
 ) -> Result<Vec<PreparedAccountValue>, PreparedColdStartError>
 where
     P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork>,
@@ -1413,37 +1451,25 @@ where
     }
 
     let block = BlockId::from((baseline.block_hash(), Some(true)));
-    let (samples, codes) = tokio::try_join!(
-        async {
-            fetch_account_fields_bulk_with_retry(provider, &targets, block)
-                .await
-                .map_err(|error| PreparedColdStartError::CodeProofFailed {
-                    address: targets[0],
-                    reason: error.to_string(),
-                })
-        },
-        futures::future::try_join_all(
-            targets
-                .iter()
-                .map(|&address| fetch_code_with_retry(provider, address, block)),
-        ),
-    )?;
+    let samples = fetch_account_fields_bulk_with_retry(provider, &targets, block)
+        .await
+        .map_err(|error| PreparedColdStartError::CodeProofFailed {
+            address: targets[0],
+            reason: error.to_string(),
+        })?;
+    let codes = futures::future::try_join_all(samples.iter().map(|(address, sample)| {
+        fetch_verified_code(provider, *address, sample.code_hash, block, memory)
+    }))
+    .await?;
 
     let identities = adapter.reviewed_code_identities(pool);
     let mut values = Vec::with_capacity(targets.len());
     for ((address, sample), code) in samples.into_iter().zip(codes) {
-        if code.is_empty() {
-            return Err(PreparedColdStartError::NoRuntimeCode { address });
-        }
-        let actual = keccak256(&code);
-        if actual != sample.code_hash {
-            return Err(PreparedColdStartError::CodeProofMismatch { address });
-        }
         let expected = identities
             .iter()
             .find(|(reviewed, _)| *reviewed == address)
             .map(|(_, hash)| *hash);
-        if expected.is_some_and(|expected| expected != actual) {
+        if expected.is_some_and(|expected| expected != sample.code_hash) {
             return Err(PreparedColdStartError::CodeProofMismatch { address });
         }
         values.push(PreparedAccountValue::new(
@@ -1519,6 +1545,7 @@ where
         baseline,
         provider.as_ref(),
         Some(&account_fetcher),
+        None,
     )
     .await?
     {
@@ -1529,8 +1556,14 @@ where
         PreparedColdStartError::Unsupported(UnsupportedReason::Protocol(pool.protocol()))
     })?;
     let verified_accounts =
-        prepare_verified_code_targets(adapter.as_ref(), &pool, baseline, provider.as_ref()).await?;
-    let discover_fetcher = DiscoverRoundFetcher::from_provider(Arc::clone(&provider));
+        prepare_verified_code_targets(adapter.as_ref(), &pool, baseline, provider.as_ref(), None)
+            .await?;
+    let discover_fetcher = DiscoverRoundFetcher::from_provider(
+        Arc::clone(&provider),
+        DiscoverBlocks::default().at(baseline),
+        pool.key.clone(),
+        None,
+    );
     prepare_resumable_pool(
         registry,
         pool,
@@ -1583,157 +1616,6 @@ pub(crate) enum PreparedPoolStep {
     Done(Box<AmmPreparedPoolState>),
 }
 
-/// Output of one background `accounts` + `discover` round.
-#[cfg(feature = "live-runtime")]
-pub(crate) struct DiscoverRoundOutput {
-    pub(crate) discovered: Vec<ColdStartCallResult>,
-    pub(crate) accounts: Vec<PreparedAccountValue>,
-}
-
-#[cfg(feature = "live-runtime")]
-type DiscoverFetchFn = dyn Fn(
-        AmmStatePoint,
-        &[Address],
-        &[ColdStartCall],
-    ) -> Result<DiscoverRoundOutput, PreparedColdStartError>
-    + Send
-    + Sync;
-
-/// Worker-owned handle that executes `plan.accounts` and `plan.discover` on a
-/// temporary hash-pinned [`EvmCache`], returning call traces and captured bytecode.
-#[cfg(feature = "live-runtime")]
-#[derive(Clone)]
-pub(crate) struct DiscoverRoundFetcher {
-    fetch: Arc<DiscoverFetchFn>,
-}
-
-#[cfg(feature = "live-runtime")]
-impl DiscoverRoundFetcher {
-    pub(crate) fn new<F>(fetch: F) -> Self
-    where
-        F: Fn(
-                AmmStatePoint,
-                &[Address],
-                &[ColdStartCall],
-            ) -> Result<DiscoverRoundOutput, PreparedColdStartError>
-            + Send
-            + Sync
-            + 'static,
-    {
-        Self {
-            fetch: Arc::new(fetch),
-        }
-    }
-
-    pub(crate) fn from_provider<P>(provider: Arc<P>) -> Self
-    where
-        P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork>
-            + Send
-            + Sync
-            + 'static,
-    {
-        Self::new(move |baseline, accounts, calls| {
-            let provider = Arc::clone(&provider);
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(execute_discover_round(provider, baseline, accounts, calls))
-            })
-        })
-    }
-
-    fn fetch(
-        &self,
-        baseline: AmmStatePoint,
-        accounts: &[Address],
-        calls: &[ColdStartCall],
-    ) -> Result<DiscoverRoundOutput, PreparedColdStartError> {
-        (self.fetch)(baseline, accounts, calls)
-    }
-}
-
-#[cfg(feature = "live-runtime")]
-async fn execute_discover_round<P>(
-    provider: Arc<P>,
-    baseline: AmmStatePoint,
-    accounts: &[Address],
-    calls: &[ColdStartCall],
-) -> Result<DiscoverRoundOutput, PreparedColdStartError>
-where
-    P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork> + Send + Sync + 'static,
-{
-    let block = BlockId::from((baseline.block_hash(), Some(true)));
-    let mut cache = EvmCache::builder(provider)
-        .block(block)
-        .chain_id(baseline.chain_id())
-        .build()
-        .await;
-
-    let mut touched: BTreeSet<Address> = accounts.iter().copied().collect();
-    for &address in accounts {
-        cache
-            .ensure_account(address)
-            .await
-            .map_err(|error| PreparedColdStartError::DiscoverFetch(error.to_string()))?;
-    }
-
-    let mut discovered = Vec::with_capacity(calls.len());
-    for call in calls {
-        touched.insert(call.to);
-        let (result, mut access) = cache
-            .call_raw_with_access_list(call.from, call.to, call.calldata.clone())
-            .map_err(|error| PreparedColdStartError::DiscoverFetch(error.to_string()))?;
-        touched.extend(access.accounts.iter().copied());
-        touched.extend(access.slots.iter().map(|(address, _)| *address));
-        if let Some(list) = &call.restrict_to {
-            let keep: HashSet<Address> = list.iter().copied().collect();
-            access.slots.retain(|(address, _)| keep.contains(address));
-            access.accounts.retain(|address| keep.contains(address));
-        }
-        discovered.push(ColdStartCallResult {
-            result: result.into(),
-            access: access.into(),
-        });
-    }
-
-    let mut overlay = EvmOverlay::new(cache.snapshot(), None);
-    let mut captured_accounts = Vec::new();
-    for address in touched {
-        let Ok(Some(info)) = overlay.basic(address) else {
-            continue;
-        };
-        let bytecode = info
-            .code
-            .or_else(|| overlay.code_by_hash(info.code_hash).ok());
-        let Some(bytes) = bytecode.map(|code| code.original_bytes()) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-        let code_hash = keccak256(&bytes);
-        let proof = AccountProof {
-            storage_hash: B256::ZERO,
-            balance: info.balance,
-            nonce: info.nonce,
-            code_hash,
-            slots: Vec::new(),
-        };
-        captured_accounts.push(PreparedAccountValue::new(address, proof, bytes));
-    }
-
-    let captured_set: HashSet<Address> = captured_accounts.iter().map(|a| a.address()).collect();
-    for call in &mut discovered {
-        call.access
-            .accounts
-            .retain(|address| captured_set.contains(address));
-    }
-
-    Ok(DiscoverRoundOutput {
-        discovered,
-        accounts: captured_accounts,
-    })
-}
-
 /// Provider handles used by one resumable pool job.
 #[cfg(feature = "live-runtime")]
 pub(crate) struct PreparedPoolFetchers {
@@ -1741,6 +1623,7 @@ pub(crate) struct PreparedPoolFetchers {
     accounts: Option<AccountProofRoundFetcher>,
     discover: Option<DiscoverRoundFetcher>,
     verified_accounts: Vec<PreparedAccountValue>,
+    memory: Option<Arc<dyn ColdStartMemory>>,
 }
 
 #[cfg(feature = "live-runtime")]
@@ -1754,6 +1637,7 @@ impl PreparedPoolFetchers {
             accounts,
             discover: None,
             verified_accounts: Vec::new(),
+            memory: None,
         }
     }
 
@@ -1767,6 +1651,12 @@ impl PreparedPoolFetchers {
 
     pub(crate) fn with_discover(mut self, discover: DiscoverRoundFetcher) -> Self {
         self.discover = Some(discover);
+        self
+    }
+
+    /// Reports what a ready pool's discover rounds read.
+    pub(crate) fn with_memory(mut self, memory: Option<Arc<dyn ColdStartMemory>>) -> Self {
+        self.memory = memory;
         self
     }
 }
@@ -1792,6 +1682,8 @@ pub(crate) struct PreparedPoolJob {
     rounds: Vec<PreparedRound>,
     report: ColdStartRunReport,
     accumulated: BTreeMap<(Address, U256), U256>,
+    memory: Option<Arc<dyn ColdStartMemory>>,
+    discover_reads: ColdStartPoolHints,
 }
 
 #[cfg(feature = "live-runtime")]
@@ -1846,6 +1738,8 @@ impl PreparedPoolJob {
             rounds: Vec::new(),
             report: ColdStartRunReport::default(),
             accumulated: BTreeMap::new(),
+            memory: fetchers.memory,
+            discover_reads: ColdStartPoolHints::default(),
         })
     }
 
@@ -1942,6 +1836,7 @@ impl PreparedPoolJob {
                 .expect("reject_unsupported_phase guards discover_fetcher");
             let output = fetcher.fetch(self.baseline, &plan.accounts, &plan.discover)?;
             merge_prepared_accounts(&mut self.account_patch, output.accounts);
+            self.discover_reads.merge(output.reads);
             output.discovered
         } else {
             Vec::new()
@@ -1995,6 +1890,11 @@ impl PreparedPoolJob {
                 .map_err(PreparedColdStartError::Prepared)?
                 .with_accounts(accounts)
                 .with_deferred(deferred);
+                if let Some(memory) = &self.memory
+                    && !self.discover_reads.accounts.is_empty()
+                {
+                    memory.remember(&self.pool.key, std::mem::take(&mut self.discover_reads));
+                }
                 Ok(PreparedPoolStep::Done(Box::new(prepared)))
             }
         }
@@ -3596,14 +3496,14 @@ mod hydration_tests {
             let mut access = StorageAccessList::default();
             access.accounts.push(target);
             access.slots.push((target, discovered_slot));
-            let proof = AccountProof {
+            let proof = evm_fork_cache::AccountProof {
                 storage_hash: B256::ZERO,
                 balance: U256::ZERO,
                 nonce: 1,
                 code_hash,
                 slots: Vec::new(),
             };
-            Ok(DiscoverRoundOutput {
+            Ok(discover::DiscoverRoundOutput {
                 discovered: vec![ColdStartCallResult {
                     result: CallOutcome::Success {
                         output: Bytes::from_static(&[0x01]),
@@ -3615,6 +3515,7 @@ mod hydration_tests {
                     PreparedAccountValue::new(target, proof.clone(), code_clone.clone()),
                     PreparedAccountValue::new(coinbase, proof, code_clone.clone()),
                 ],
+                reads: ColdStartPoolHints::default(),
             })
         });
 

@@ -44,6 +44,12 @@ remain conservative; applications should tune pool concurrency and serialized
 request bytes from measurements of their provider set rather than treating a
 slot count as a universal RPC limit.
 
+Discover rounds of all pools share one fork backend per base block. An application
+can also pass a `ColdStartMemory` to `attach_cold_start_worker_with_memory`. It
+keeps the keys each pool's discovery read and runtime code by hash, so a later
+start loads them in bulk. Its answers are hints only: values are read again at the
+base block, and code must match the `EXTCODEHASH` read there.
+
 Discovery and dynamic ownership use the same actor and worker:
 
 ```rust,ignore

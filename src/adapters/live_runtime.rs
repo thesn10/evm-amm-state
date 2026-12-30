@@ -1743,7 +1743,26 @@ impl AmmRuntimeHandle {
             + Sync
             + 'static,
     {
-        let (control, handle) = spawn_cold_start_worker(self.clone(), provider, config)?;
+        self.attach_cold_start_worker_with_memory(provider, config, None)
+            .await
+    }
+
+    /// [`attach_cold_start_worker`](Self::attach_cold_start_worker) with hints from earlier
+    /// cold starts, which save provider reads and are verified before use.
+    pub async fn attach_cold_start_worker_with_memory<P>(
+        &self,
+        provider: P,
+        config: AmmColdStartWorkerConfig,
+        memory: Option<Arc<dyn super::ColdStartMemory>>,
+    ) -> Result<AmmColdStartWorkerHandle, AmmColdStartWorkerError>
+    where
+        P: crate::alloy_provider::Provider<crate::alloy_network::AnyNetwork>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        let (control, handle) = spawn_cold_start_worker(self.clone(), provider, config, memory)?;
         let (response, result) = oneshot::channel();
         self.commands
             .send(AmmRuntimeCommand::AttachColdStartWorker { control, response })

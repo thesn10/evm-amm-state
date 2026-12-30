@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Background discover rounds share one fork backend per base block: the block
+  header is read once per block and `eth_chainId` never, and pools of the same
+  block reuse each other's accounts and slots. A round whose block header cannot
+  be read now fails as a transient error instead of running without a block env.
+- Add `ColdStartMemory`, passed to
+  `AmmRuntimeHandle::attach_cold_start_worker_with_memory`: it recalls what a
+  pool's last discovery read, so the next one loads those keys in bulk, and
+  offers runtime code by hash. Values are always read at the base block and code
+  is used only if it matches the `EXTCODEHASH` there. Verified code targets are
+  loaded with `eth_getCode` only after their code hash is known and not in memory.
 - `AmmSubscriberDriverHandle::shutdown` returns once the runtime has let go of
   the driver, so another one can be attached at once.
 - A subscriber can be attached while pools are under repair; this left the

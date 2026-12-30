@@ -15,9 +15,10 @@ use evm_fork_cache::cold_start::{StorageRoundFetcher, StorageRoundRequest};
 use evm_fork_cache::{StorageBatchConfig, StorageFetchStrategy};
 
 use super::cold_start::{
-    DiscoverRoundFetcher, PreparedPoolFetchers, PreparedPoolJob, PreparedPoolStep,
-    PreparedSnapshotState, ResumableColdStartConfig, bulk_account_fields_proof_fetcher,
-    fetch_account_fields_bulk_with_retry, prepare_fast_pool, prepare_verified_code_targets,
+    ColdStartMemory, DiscoverBlocks, DiscoverRoundFetcher, PreparedPoolFetchers, PreparedPoolJob,
+    PreparedPoolStep, PreparedSnapshotState, ResumableColdStartConfig,
+    bulk_account_fields_proof_fetcher, fetch_account_fields_bulk_with_retry, prepare_fast_pool,
+    prepare_verified_code_targets,
 };
 use super::live_runtime::AmmAttemptError;
 use super::{
@@ -925,11 +926,19 @@ where
         .collect())
 }
 
+/// What the cold starts of one worker share.
+#[derive(Clone)]
+struct SharedReads {
+    blocks: Arc<DiscoverBlocks>,
+    memory: Option<Arc<dyn ColdStartMemory>>,
+}
+
 async fn run_cold_start_quantum<P>(
     runtime: AmmRuntimeHandle,
     provider: P,
     accepted: AcceptedExecution,
     config: AmmColdStartWorkerConfig,
+    shared: SharedReads,
     mut shutdown: watch::Receiver<bool>,
 ) -> QuantumResult
 where
@@ -977,6 +986,7 @@ where
                     baseline,
                     provider.as_ref(),
                     Some(&account_fetcher),
+                    shared.memory.as_deref(),
                 ) => result,
             };
             if *shutdown.borrow() {
@@ -1018,6 +1028,7 @@ where
                         &job.registration,
                         baseline,
                         provider.as_ref(),
+                        shared.memory.as_deref(),
                     )
                     .await
                     {
@@ -1032,8 +1043,12 @@ where
                         config.storage_batch_config,
                         config.storage_fetch_strategy,
                     );
-                    let discover_fetcher =
-                        DiscoverRoundFetcher::from_provider(Arc::clone(&provider));
+                    let discover_fetcher = DiscoverRoundFetcher::from_provider(
+                        Arc::clone(&provider),
+                        shared.blocks.at(baseline),
+                        job.registration.key.clone(),
+                        shared.memory.clone(),
+                    );
                     let base = Arc::new(PreparedSnapshotState::new(started.cache_snapshot()));
                     match PreparedPoolJob::new(
                         registry,
@@ -1043,7 +1058,8 @@ where
                         base,
                         PreparedPoolFetchers::new(storage_fetcher, Some(account_fetcher))
                             .with_verified_accounts(verified_accounts)
-                            .with_discover(discover_fetcher),
+                            .with_discover(discover_fetcher)
+                            .with_memory(shared.memory),
                         ResumableColdStartConfig::default(),
                     ) {
                         Ok(mut prepared) => match prepared.step() {
@@ -1190,6 +1206,7 @@ pub(crate) fn spawn_cold_start_worker<P>(
     runtime: AmmRuntimeHandle,
     provider: P,
     config: AmmColdStartWorkerConfig,
+    memory: Option<Arc<dyn ColdStartMemory>>,
 ) -> Result<(AmmColdStartWorkerControl, AmmColdStartWorkerHandle), AmmColdStartWorkerError>
 where
     P: Provider<AnyNetwork> + Clone + Send + Sync + 'static,
@@ -1203,6 +1220,10 @@ where
     let task_shutdown = shutdown_tx.clone();
     let accepted_jobs = Arc::new(AtomicUsize::new(0));
     let worker_jobs = Arc::clone(&accepted_jobs);
+    let shared = SharedReads {
+        blocks: Arc::default(),
+        memory,
+    };
     tokio::spawn(async move {
         let mut children = JoinSet::new();
         let mut in_flight = HashMap::new();
@@ -1237,6 +1258,7 @@ where
                     provider.clone(),
                     job,
                     config,
+                    shared.clone(),
                     task_shutdown.subscribe(),
                 ));
                 in_flight.insert(task.id(), (work.clone(), admission.clone()));

@@ -107,6 +107,8 @@ pub use cold_start::{
     HydrationError, SlotFetch, SlotOutcome, StorageAccessList, supports_one_shot_hydration,
 };
 #[cfg(feature = "live-runtime")]
+pub use cold_start::{ColdStartMemory, ColdStartPoolHints};
+#[cfg(feature = "live-runtime")]
 pub use cold_start_scheduler::{
     AmmColdStartOptions, AmmColdStartWorkerConfig, AmmColdStartWorkerError,
     AmmColdStartWorkerHandle, AmmColdStartWorkerState, AmmScheduledPool,
