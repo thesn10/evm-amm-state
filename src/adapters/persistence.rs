@@ -393,6 +393,10 @@ enum PersistedMetadata {
         token0: Option<Address>,
         token1: Option<Address>,
         fee_bps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        factory: Option<Address>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        router: Option<Address>,
     },
     UniswapV3 {
         metadata: PersistedV3Metadata,
@@ -630,6 +634,8 @@ impl TryFrom<&PoolRegistration> for PersistedRegistration {
                     token0: metadata.token0,
                     token1: metadata.token1,
                     fee_bps: metadata.fee_bps,
+                    factory: metadata.factory,
+                    router: metadata.router,
                 }
             }
             ProtocolMetadata::UniswapV3(metadata)
@@ -745,11 +751,15 @@ impl TryFrom<PersistedRegistration> for PoolRegistration {
                 token0,
                 token1,
                 fee_bps,
+                factory,
+                router,
             } if matches!(key, PoolKey::UniswapV2(_)) => {
                 ProtocolMetadata::UniswapV2(UniswapV2Metadata {
                     token0,
                     token1,
                     fee_bps,
+                    factory,
+                    router,
                 })
             }
             PersistedMetadata::UniswapV3 { metadata } if matches!(key, PoolKey::UniswapV3(_)) => {

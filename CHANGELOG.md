@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `ColdStartCallResult::codeless_accounts` names the accounts a discover call
+  touched that have no code (precompiles, EOAs), before `restrict_to`.
+- Runtime-code proofs for PRJX V3 and HyperSwap V3 (HyperEVM), SushiSwap V2 and
+  PancakeSwap V2 (Ethereum) and PRJX V2 (HyperEVM), selected by the pool's factory.
+- `UniswapV2Metadata` carries `factory` and `router`, set by discovery from
+  `UniswapV2FactoryConfig` (`with_router`) and persisted.
+- Aero CL on Robinhood Chain (4663). Its quote overrides stub `ArbSys`, so it
+  quotes on a snapshot overlay, not on a live-backed `EvmCache`.
 - Owner reconciliation asks the provider for fewer block checks: a target in the
   driver's canonical history is not checked before its logs, and confirmed start
   blocks are remembered. `AmmSubscriberDriverConfig::with_verify_reconcile_target(true)`

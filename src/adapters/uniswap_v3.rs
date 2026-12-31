@@ -1,5 +1,5 @@
 use super::aero_cl_pool::{
-    AERO_CL_BASE, AERO_CL_ETHEREUM, AERO_CL_IMPLEMENTATION,
+    AERO_CL_BASE, AERO_CL_DEPLOYMENTS, AERO_CL_ETHEREUM, AERO_CL_IMPLEMENTATION,
     AERO_CL_IMPLEMENTATION_RUNTIME_CODE_HASH, AERO_CL_PROXY_RUNTIME_CODE_HASH, AdmittedAeroClPool,
     AeroClDeployment, admit_aero_cl_pool,
 };
@@ -727,15 +727,21 @@ impl ConcentratedLiquidityAdapter {
     /// the path tokens: the pool tape and the pool's gauge are replaced by a
     /// runtime that returns one zero word (`record` return data is discarded;
     /// `settleGauge` reports zero emissions, which no quoted amount depends
-    /// on). Empty for every other registration.
+    /// on). On an Arbitrum deployment `ArbSys` is stubbed too; executing the swap in revm needs
+    /// the same override. Empty for every other registration.
     pub fn aero_cl_quote_code_overrides(pool: &PoolRegistration) -> Vec<(Address, Bytes)> {
         let Some(reviewed) = aero_cl_runtime(pool) else {
             return Vec::new();
         };
         let stub = Bytes::from_static(ZERO_WORD_RUNTIME);
+        let arb_sys = reviewed
+            .arb_sys
+            .then(|| (ARB_SYS, Bytes::from_static(ARB_SYS_RUNTIME)));
+
         std::iter::once(reviewed.pool_tape.0)
             .chain(reviewed.gauge.map(|(gauge, _)| gauge))
             .map(|address| (address, stub.clone()))
+            .chain(arb_sys)
             .collect()
     }
 }
@@ -965,6 +971,8 @@ struct ReviewedAeroClRuntime {
     /// the implementation every gauge proxy delegates to.
     gauge: Option<(Address, B256)>,
     gauge_implementation: (Address, B256),
+    /// Whether the runtimes read the block number from `ArbSys`.
+    arb_sys: bool,
     /// The NonfungiblePositionManager the gauge stakes through (same address
     /// on every chain, per-chain runtime); staking evidence binds to it.
     nft: (Address, B256),
@@ -1041,10 +1049,12 @@ const AERO_CL_POOL_TAPE: (Address, B256) = (
 );
 const AERO_CL_GAUGE_PROXY_RUNTIME_CODE_HASH: B256 =
     b256!("b03fb822ffeb7154c5d94f0206d76b417f4f97b2b0a744e07e289cfb5fd0c639");
-const AERO_CL_GAUGE_IMPLEMENTATION: (Address, B256) = (
-    alloy_primitives::address!("89e91a960154b1ed6c093039a8f0725ab67d14e0"),
-    b256!("fdb516e0cf5b1c3f42789c4d7607a16e16b0ae5e73894e21e52a29c93b1ecee3"),
-);
+const AERO_CL_GAUGE_IMPLEMENTATION: Address =
+    alloy_primitives::address!("89e91a960154b1ed6c093039a8f0725ab67d14e0");
+/// Arbitrum's `ArbSys` precompile; revm only sees its `0xfe` placeholder code.
+const ARB_SYS: Address = alloy_primitives::address!("0000000000000000000000000000000000000064");
+/// Returns `block.number` for any call: a fork's block number is the L2 one `arbBlockNumber()` gives.
+const ARB_SYS_RUNTIME: &[u8] = &[0x43, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
 const AERO_CL_UNSTAKED_FEE_MODULE: Address =
     alloy_primitives::address!("cc421483cd131a8fd6b68c37e46f244dbec4f797");
 const AERO_CL_VOTER: Address =
@@ -1087,7 +1097,11 @@ impl ReviewedAeroClRuntime {
             unstaked_fee_module_wired: deployment.unstaked_fee_module_wired,
             pool_tape: AERO_CL_POOL_TAPE,
             gauge: gauge.map(|gauge| (gauge, AERO_CL_GAUGE_PROXY_RUNTIME_CODE_HASH)),
-            gauge_implementation: AERO_CL_GAUGE_IMPLEMENTATION,
+            gauge_implementation: (
+                AERO_CL_GAUGE_IMPLEMENTATION,
+                deployment.gauge_implementation_runtime_code_hash,
+            ),
+            arb_sys: deployment.arb_sys,
             nft: (AERO_CL_NFT, deployment.nft_runtime_code_hash),
             voter: AERO_CL_VOTER,
             factory_registry: deployment.factory_registry,
@@ -1257,7 +1271,7 @@ pub(crate) fn is_aero_cl_governance_emitter(address: Address) -> bool {
         AERO_CL_UNSTAKED_FEE_MODULE,
     ]
     .contains(&address)
-        || [AERO_CL_ETHEREUM, AERO_CL_BASE].iter().any(|deployment| {
+        || AERO_CL_DEPLOYMENTS.iter().any(|deployment| {
             deployment.factory == address
                 || deployment
                     .mev_tax_module

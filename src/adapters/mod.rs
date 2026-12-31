@@ -94,8 +94,9 @@ mod v3_transition;
 pub use bytecode::{
     AdapterCodeSeed, BytecodePatch, BytecodeTemplateError, V3ImmutablePatchValues,
     V3ImmutablePatches, V3RuntimeBytecodeTemplate, uniswap_v2_pair_code_seed,
-    uniswap_v2_pair_runtime_bytecode, uniswap_v2_pair_runtime_code_hash, uniswap_v3_code_seed,
-    uniswap_v3_max_liquidity_per_tick, uniswap_v3_pool_template, v3_code_seed_from_metadata,
+    uniswap_v2_pair_code_seed_for_factory, uniswap_v2_pair_runtime_bytecode,
+    uniswap_v2_pair_runtime_code_hash, uniswap_v3_code_seed, uniswap_v3_max_liquidity_per_tick,
+    uniswap_v3_pool_template, v3_code_seed_from_metadata,
 };
 pub use cache::{
     AdapterCache, CacheError, CallOutcome, CallTxContext, PurgeScope, SkippedDelta, SkippedMask,

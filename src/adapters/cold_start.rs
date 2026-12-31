@@ -291,12 +291,21 @@ pub struct ColdStartCallResult {
     pub result: CallOutcome,
     /// The storage slots and accounts the call touched (after `restrict_to`).
     pub access: StorageAccessList,
+    /// Touched accounts without runtime code (precompiles, EOAs), before `restrict_to`; sorted.
+    ///
+    /// Only discover rounds that filter `access.accounts` fill it; elsewhere it is empty and
+    /// `access.accounts` still holds them.
+    pub codeless_accounts: Vec<Address>,
 }
 
 impl ColdStartCallResult {
     /// A discover-call result from its classified outcome and access list.
     pub fn new(result: CallOutcome, access: StorageAccessList) -> Self {
-        Self { result, access }
+        Self {
+            result,
+            access,
+            codeless_accounts: Vec::new(),
+        }
     }
 }
 
@@ -305,6 +314,7 @@ impl From<evm_fork_cache::cold_start::ColdStartCallResult> for ColdStartCallResu
         Self {
             result: CallOutcome::from(call.result),
             access: StorageAccessList::from(call.access),
+            codeless_accounts: Vec::new(),
         }
     }
 }
@@ -2119,7 +2129,7 @@ fn finalize_prepared_registration(
     pool.metadata = ProtocolMetadata::UniswapV2(UniswapV2Metadata {
         token0: Some(token0),
         token1: Some(token1),
-        fee_bps: existing.fee_bps,
+        ..existing.clone()
     });
     Ok(())
 }
@@ -3511,6 +3521,7 @@ mod hydration_tests {
                         gas_used: 21_000,
                     },
                     access,
+                    codeless_accounts: Vec::new(),
                 }],
                 accounts: vec![
                     PreparedAccountValue::new(target, proof.clone(), code_clone.clone()),

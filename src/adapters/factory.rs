@@ -716,6 +716,8 @@ pub struct UniswapV2FactoryConfig {
     pub init_code_hash: Option<B256>,
     /// Optional swap fee (basis points) carried into discovered pool metadata.
     pub fee_bps: Option<u32>,
+    /// The fork's `Router02`, carried into discovered pool metadata.
+    pub router: Option<Address>,
 }
 
 #[cfg(feature = "uniswap-v2")]
@@ -727,7 +729,14 @@ impl UniswapV2FactoryConfig {
             get_pair_base_slot: UNISWAP_V2_GET_PAIR_BASE_SLOT,
             init_code_hash: None,
             fee_bps: None,
+            router: None,
         }
+    }
+
+    /// Set the fork's `Router02` for discovered pools.
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
     }
 
     /// Override the `getPair` mapping base slot (for a non-canonical fork).
@@ -1823,7 +1832,9 @@ impl UniswapV2Factory {
     ) -> DiscoveredPool {
         let mut metadata = UniswapV2Metadata::default()
             .with_token0(token0)
-            .with_token1(token1);
+            .with_token1(token1)
+            .with_factory(self.config.factory);
+        metadata.router = self.config.router;
         if let Some(fee_bps) = self.config.fee_bps {
             metadata = metadata.with_fee_bps(fee_bps);
         }

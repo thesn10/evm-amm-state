@@ -1,4 +1,6 @@
-use super::bytecode::{AdapterCodeSeed, BytecodeTemplateError, uniswap_v2_pair_code_seed};
+use super::bytecode::{
+    AdapterCodeSeed, BytecodeTemplateError, uniswap_v2_pair_code_seed_for_factory,
+};
 use super::cold_start::{
     AdapterColdStartPlanner, ColdStartPlan, ColdStartResults, ColdStartRunReport, ColdStartStep,
     SlotFetch,
@@ -87,10 +89,13 @@ impl AmmAdapter for UniswapV2Adapter {
         let Some(address) = pool.key.address() else {
             return Ok(Vec::new());
         };
-        let ProtocolMetadata::UniswapV2(_) = &pool.metadata else {
+        let ProtocolMetadata::UniswapV2(metadata) = &pool.metadata else {
             return Ok(Vec::new());
         };
-        Ok(vec![uniswap_v2_pair_code_seed(address)])
+        Ok(vec![uniswap_v2_pair_code_seed_for_factory(
+            address,
+            metadata.factory,
+        )])
     }
 
     fn decode_event(
@@ -168,7 +173,7 @@ impl AmmAdapter for UniswapV2Adapter {
     /// element of the returned `amounts` array is the output for `tokenOut`.
     fn simulate_swap(
         &self,
-        _pool: &PoolRegistration,
+        pool: &PoolRegistration,
         cache: &mut dyn AdapterCache,
         token_in: Address,
         token_out: Address,
@@ -183,7 +188,11 @@ impl AmmAdapter for UniswapV2Adapter {
             .abi_encode(),
         );
 
-        let output = quote_via_call_from(cache, config.from, config.v2_router, calldata)?;
+        let router = match &pool.metadata {
+            ProtocolMetadata::UniswapV2(metadata) => metadata.quote_target(config),
+            _ => config.v2_router,
+        };
+        let output = quote_via_call_from(cache, config.from, router, calldata)?;
         let amounts = getAmountsOutCall::abi_decode_returns_validate(&output)
             .map_err(|_| SimError::MalformedOutput("getAmountsOut return"))?;
 
@@ -327,17 +336,14 @@ impl AdapterColdStartPlanner for UniswapV2ColdStartPlanner {
             Some(V2Verdict::Ready) => {
                 // Merge into existing metadata so any config-supplied `fee_bps`
                 // (V2 has no on-chain fee) survives the cold-start.
-                let metadata = match &pool.metadata {
-                    ProtocolMetadata::UniswapV2(existing) => UniswapV2Metadata {
-                        token0: self.decoded_token0,
-                        token1: self.decoded_token1,
-                        fee_bps: existing.fee_bps,
-                    },
-                    _ => UniswapV2Metadata {
-                        token0: self.decoded_token0,
-                        token1: self.decoded_token1,
-                        fee_bps: None,
-                    },
+                let existing = match &pool.metadata {
+                    ProtocolMetadata::UniswapV2(existing) => existing.clone(),
+                    _ => UniswapV2Metadata::default(),
+                };
+                let metadata = UniswapV2Metadata {
+                    token0: self.decoded_token0,
+                    token1: self.decoded_token1,
+                    ..existing
                 };
                 pool.metadata = ProtocolMetadata::UniswapV2(metadata);
                 pool.status = PoolStatus::Ready;

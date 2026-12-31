@@ -386,3 +386,50 @@ async fn a_worker_learns_in_one_start_and_saves_reads_in_the_next() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codeless_account_is_reported_outside_restrict_to() {
+    const PRECOMPILE: Address =
+        alloy_primitives::address!("0000000000000000000000000000000000000808");
+    const PROBE: Address = Address::repeat_byte(0x45);
+    const REVERTING: Address = Address::repeat_byte(0x46);
+    // STATICCALL(0x808), then RETURN resp. REVERT
+    let probe = |last: u8| {
+        Bytes::from(vec![
+            0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x08, 0x08, 0x5a, 0xfa, 0x5f, 0x5f, last,
+        ])
+    };
+    let header = header(500);
+    let accounts = [
+        (PROBE, (U256::ZERO, probe(0xf3))),
+        (REVERTING, (U256::ZERO, probe(0xfd))),
+    ];
+    let chain = Chain::new(
+        [(header.hash, (header, U256::ZERO))].into(),
+        accounts.into(),
+    );
+    let block = DiscoverBlocks::default().at(point(500));
+    let calls = [PROBE, REVERTING].map(|to| {
+        let mut call = ColdStartCall::new(Address::ZERO, to, Bytes::new());
+        call.restrict_to = Some(vec![to]);
+        call
+    });
+
+    let output = fetcher(&chain, &block, pool(1), None)
+        .fetch(point(500), &[], &calls)
+        .unwrap_or_else(|error| panic!("round succeeds: {error}"));
+
+    assert!(matches!(
+        output.discovered[0].result,
+        CallOutcome::Success { .. }
+    ));
+    assert!(matches!(
+        output.discovered[1].result,
+        CallOutcome::Revert { .. }
+    ));
+    for call in &output.discovered {
+        assert!(call.codeless_accounts.contains(&PRECOMPILE));
+        assert!(call.codeless_accounts.is_sorted());
+        assert!(!call.access.accounts.contains(&PRECOMPILE));
+    }
+}

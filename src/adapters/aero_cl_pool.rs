@@ -49,6 +49,9 @@ pub(crate) struct AeroClDeployment {
     pub(crate) unstaked_fee_module_wired: bool,
     pub(crate) nft_runtime_code_hash: B256,
     pub(crate) factory_registry: Address,
+    pub(crate) gauge_implementation_runtime_code_hash: B256,
+    /// Arbitrum chain: hook and gauge read `ArbSys.arbBlockNumber()` instead of `block.number`.
+    pub(crate) arb_sys: bool,
 }
 
 pub(crate) const AERO_CL_ETHEREUM: AeroClDeployment = AeroClDeployment {
@@ -69,6 +72,10 @@ pub(crate) const AERO_CL_ETHEREUM: AeroClDeployment = AeroClDeployment {
         "0e52c540913f0de73b9063379637246c59eff6e75ebad5ad7ed23f0bd591ab04"
     ),
     factory_registry: address!("dd1705e23762f4d6e44d8c31bd8ea80c54612239"),
+    gauge_implementation_runtime_code_hash: b256!(
+        "fdb516e0cf5b1c3f42789c4d7607a16e16b0ae5e73894e21e52a29c93b1ecee3"
+    ),
+    arb_sys: false,
 };
 
 pub(crate) const AERO_CL_BASE: AeroClDeployment = AeroClDeployment {
@@ -92,9 +99,38 @@ pub(crate) const AERO_CL_BASE: AeroClDeployment = AeroClDeployment {
         "b2d0d8278354542651e2db288b71292635d9fd7bd28784f736373da801974599"
     ),
     factory_registry: address!("7b2a2c12dc5ea2a31455952a05031c3e4bb28f3e"),
+    gauge_implementation_runtime_code_hash: b256!(
+        "fdb516e0cf5b1c3f42789c4d7607a16e16b0ae5e73894e21e52a29c93b1ecee3"
+    ),
+    arb_sys: false,
 };
 
-const AERO_CL_DEPLOYMENTS: [AeroClDeployment; 2] = [AERO_CL_ETHEREUM, AERO_CL_BASE];
+pub(crate) const AERO_CL_ROBINHOOD: AeroClDeployment = AeroClDeployment {
+    chain_id: 4_663,
+    factory: address!("c63d7338c178e805c544b8f897066bd3bbcbe136"),
+    factory_runtime_code_hash: b256!(
+        "3e53af145d8106d91fad73c6dbbbfe3229c5aa96aab1e18a4bf49a705c773ef5"
+    ),
+    hook_runtime_code_hash: b256!(
+        "cbeeeb0c4af5dec3426c4d6484190547ea03e88da5df3a78659a0451a4cf992f"
+    ),
+    mev_tax_module: None,
+    unstaked_fee_module_runtime_code_hash: b256!(
+        "abf31db2f67c3ca755a4eb1830d081dee54ff1e5aed900e81f8f93ba98e3ad67"
+    ),
+    unstaked_fee_module_wired: true,
+    nft_runtime_code_hash: b256!(
+        "7e22754a0f49a6580e5a4ffde6aab1075f0b7fb1d2af55b8b465509a2fccb68c"
+    ),
+    factory_registry: address!("dd1705e23762f4d6e44d8c31bd8ea80c54612239"),
+    gauge_implementation_runtime_code_hash: b256!(
+        "85cd40211cddf750dc9bb845203b523092d062179ea36b04bc1a74a2dcf1bad9"
+    ),
+    arb_sys: true,
+};
+
+pub(crate) const AERO_CL_DEPLOYMENTS: [AeroClDeployment; 3] =
+    [AERO_CL_ETHEREUM, AERO_CL_BASE, AERO_CL_ROBINHOOD];
 
 /// The reviewed Aero CL deployment whose factory is `factory`, if any.
 pub(crate) fn aero_cl_deployment_for_factory(factory: Address) -> Option<AeroClDeployment> {
@@ -188,6 +224,19 @@ mod tests {
         assert_eq!(
             aero_cl_pool_address(AERO_CL_BASE.factory, WETH, USDC, 100),
             BASE_WETH_USDC_100
+        );
+    }
+
+    #[test]
+    fn create2_reproduces_a_robinhood_pool() {
+        assert_eq!(
+            aero_cl_pool_address(
+                AERO_CL_ROBINHOOD.factory,
+                address!("2e8c31162b855a2ffa90f6f8634643ad6f111e18"),
+                address!("5fc5360d0400a0fd4f2af552add042d716f1d168"),
+                100,
+            ),
+            address!("dcd2043ffb830072a10c692b38e1eb0a2ce45f8f")
         );
     }
 

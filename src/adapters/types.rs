@@ -1287,7 +1287,8 @@ impl ProtocolMetadata {
     ///
     /// - Uniswap V3 family → the resolved quoter ([`V3Metadata::quote_target`]:
     ///   the pool's own `quoter`, else [`SimConfig::v3_quoter`]).
-    /// - Uniswap V2 → [`SimConfig::v2_router`].
+    /// - Uniswap V2 → the resolved router ([`UniswapV2Metadata::quote_target`]:
+    ///   the pool's own `router`, else [`SimConfig::v2_router`]).
     /// - Balancer V2 → the pool's `vault` (empty until the vault is known).
     /// - Uniswap V4 → the resolved `V4Quoter` ([`UniswapV4Metadata::quote_target`])
     ///   and the `PoolManager` it unlocks.
@@ -1308,7 +1309,7 @@ impl ProtocolMetadata {
     /// [`SimConfig::v2_router`]: super::SimConfig::v2_router
     pub fn quote_code_targets(&self, config: &SimConfig) -> Vec<Address> {
         match self {
-            ProtocolMetadata::UniswapV2(_) => vec![config.v2_router],
+            ProtocolMetadata::UniswapV2(metadata) => vec![metadata.quote_target(config)],
             ProtocolMetadata::UniswapV3(metadata)
             | ProtocolMetadata::PancakeV3(metadata)
             | ProtocolMetadata::Slipstream(metadata) => vec![metadata.quote_target(config)],
@@ -1450,9 +1451,31 @@ pub struct UniswapV2Metadata {
     pub token1: Option<Address>,
     /// Config-supplied swap fee in basis points (V2 has no on-chain fee slot).
     pub fee_bps: Option<u32>,
+    /// The deploying factory; selects the pair runtime a fork's code proof expects.
+    pub factory: Option<Address>,
+    /// The `Router02` of this pair's venue; [`SimConfig::v2_router`](super::SimConfig::v2_router)
+    /// when unset. A router only quotes pairs of its own factory.
+    pub router: Option<Address>,
 }
 
 impl UniswapV2Metadata {
+    /// Set the deploying factory.
+    pub fn with_factory(mut self, factory: Address) -> Self {
+        self.factory = Some(factory);
+        self
+    }
+
+    /// Set the venue's `Router02`.
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
+    }
+
+    /// The router this pair quotes through.
+    pub fn quote_target(&self, config: &SimConfig) -> Address {
+        self.router.unwrap_or(config.v2_router)
+    }
+
     /// Set the pool's `token0` address.
     pub fn with_token0(mut self, token0: Address) -> Self {
         self.token0 = Some(token0);

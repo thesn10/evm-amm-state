@@ -404,6 +404,8 @@ async fn execute_discover_round(
             .map_err(|error| PreparedColdStartError::DiscoverFetch(error.to_string()))?;
         touched.extend(access.accounts.iter().copied());
         touched.extend(access.slots.iter().map(|(address, _)| *address));
+        // Narrowed to the codeless ones once the round's code is known
+        let codeless_accounts = access.accounts.iter().copied().collect::<Vec<_>>();
         if let Some(list) = &call.restrict_to {
             let keep: HashSet<Address> = list.iter().copied().collect();
             access.slots.retain(|(address, _)| keep.contains(address));
@@ -412,6 +414,7 @@ async fn execute_discover_round(
         discovered.push(ColdStartCallResult {
             result: result.into(),
             access: access.into(),
+            codeless_accounts,
         });
     }
 
@@ -421,6 +424,10 @@ async fn execute_discover_round(
         call.access
             .accounts
             .retain(|address| captured_set.contains(address));
+        call.codeless_accounts
+            .retain(|address| !captured_set.contains(address));
+        call.codeless_accounts.sort_unstable();
+        call.codeless_accounts.dedup();
     }
     if let Some(memory) = memory {
         remember_new_code(memory, &captured_accounts);

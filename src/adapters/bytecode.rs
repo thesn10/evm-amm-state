@@ -7,8 +7,8 @@
 use std::fmt;
 use std::sync::LazyLock;
 
-use alloy_primitives::{Address, B256, Bytes, U256};
 use crate::revm::state::Bytecode;
+use alloy_primitives::{Address, B256, Bytes, U256, address};
 
 use super::types::V3Metadata;
 
@@ -86,6 +86,123 @@ const UNISWAP_V3_IMMUTABLE_PATCHES: V3ImmutablePatches = V3ImmutablePatches {
     max_liquidity_per_tick: &V3_MAX_LIQUIDITY_PER_TICK_PATCHES,
 };
 
+// Forks whose pair/pool runtime differs from Uniswap's, keyed by factory. Each runtime was read
+// from chain and its storage layout checked against the Uniswap V2 (slots 6-8) / V3 getters.
+const V2_FORK_PAIR_RUNTIMES: [(Address, &[u8]); 3] = [
+    // SushiSwap V2, Ethereum
+    (
+        address!("C0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac"),
+        include_bytes!("bytecodes/sushiswap_v2_pair_runtime.bin"),
+    ),
+    // PancakeSwap V2, Ethereum
+    (
+        address!("1097053Fd2ea711dad45caCcc45EfF7548fCB362"),
+        include_bytes!("bytecodes/pancakeswap_v2_pair_runtime.bin"),
+    ),
+    // PRJX V2, HyperEVM
+    (
+        address!("b0D032B6cC82e37488497781338f359cE8CC40e0"),
+        include_bytes!("bytecodes/prjx_v2_pair_runtime.bin"),
+    ),
+];
+
+const PRJX_V3_IMMUTABLE_PATCHES: V3ImmutablePatches = V3ImmutablePatches {
+    pool_address: &[BytecodePatch::new(11022, 32)],
+    factory: &[
+        BytecodePatch::new(8168, 32),
+        BytecodePatch::new(8655, 32),
+        BytecodePatch::new(10275, 32),
+    ],
+    token0: &[
+        BytecodePatch::new(2138, 32),
+        BytecodePatch::new(4707, 32),
+        BytecodePatch::new(6593, 32),
+        BytecodePatch::new(7675, 32),
+        BytecodePatch::new(8976, 32),
+        BytecodePatch::new(15263, 32),
+    ],
+    token1: &[
+        BytecodePatch::new(4405, 32),
+        BytecodePatch::new(6642, 32),
+        BytecodePatch::new(7777, 32),
+        BytecodePatch::new(9110, 32),
+        BytecodePatch::new(10347, 32),
+        BytecodePatch::new(15592, 32),
+    ],
+    fee: &[
+        BytecodePatch::new(3191, 32),
+        BytecodePatch::new(6456, 32),
+        BytecodePatch::new(6511, 32),
+        BytecodePatch::new(10383, 32),
+    ],
+    tick_spacing: &[
+        BytecodePatch::new(2952, 32),
+        BytecodePatch::new(10311, 32),
+        BytecodePatch::new(18967, 32),
+        BytecodePatch::new(19017, 32),
+    ],
+    max_liquidity_per_tick: &[
+        BytecodePatch::new(8027, 32),
+        BytecodePatch::new(18860, 32),
+        BytecodePatch::new(18915, 32),
+    ],
+};
+const HYPERSWAP_V3_IMMUTABLE_PATCHES: V3ImmutablePatches = V3ImmutablePatches {
+    pool_address: &[BytecodePatch::new(11090, 32)],
+    factory: &[
+        BytecodePatch::new(8248, 32),
+        BytecodePatch::new(8735, 32),
+        BytecodePatch::new(10355, 32),
+    ],
+    token0: &[
+        BytecodePatch::new(2218, 32),
+        BytecodePatch::new(4787, 32),
+        BytecodePatch::new(6673, 32),
+        BytecodePatch::new(7755, 32),
+        BytecodePatch::new(9056, 32),
+        BytecodePatch::new(15411, 32),
+    ],
+    token1: &[
+        BytecodePatch::new(4485, 32),
+        BytecodePatch::new(6722, 32),
+        BytecodePatch::new(7857, 32),
+        BytecodePatch::new(9190, 32),
+        BytecodePatch::new(10427, 32),
+        BytecodePatch::new(15740, 32),
+    ],
+    fee: &[
+        BytecodePatch::new(3271, 32),
+        BytecodePatch::new(6536, 32),
+        BytecodePatch::new(6591, 32),
+        BytecodePatch::new(10463, 32),
+    ],
+    tick_spacing: &[
+        BytecodePatch::new(3032, 32),
+        BytecodePatch::new(10391, 32),
+        BytecodePatch::new(19128, 32),
+        BytecodePatch::new(19178, 32),
+    ],
+    max_liquidity_per_tick: &[
+        BytecodePatch::new(8107, 32),
+        BytecodePatch::new(19021, 32),
+        BytecodePatch::new(19076, 32),
+    ],
+};
+const V3_FORK_POOL_TEMPLATES: [(Address, &[u8], V3ImmutablePatches); 2] = [
+    // PRJX V3, HyperEVM
+    (
+        address!("Ff7B3e8C00e57ea31477c32A5B52a58Eea47b072"),
+        include_bytes!("bytecodes/prjx_v3_pool_template.bin"),
+        PRJX_V3_IMMUTABLE_PATCHES,
+    ),
+    // HyperSwap V3, HyperEVM
+    (
+        address!("B1c0fa0B789320044A6F623cFe5eBda9562602E3"),
+        include_bytes!("bytecodes/hyperswap_v3_pool_template.bin"),
+        HYPERSWAP_V3_IMMUTABLE_PATCHES,
+    ),
+];
+
 /// Runtime bytecode to seed for one on-chain account before cold-start.
 ///
 /// `#[non_exhaustive]`: Construct via [`AdapterCodeSeed::new`] or
@@ -140,6 +257,31 @@ pub fn uniswap_v2_pair_code_seed(address: Address) -> AdapterCodeSeed {
     )
 }
 
+/// Runtime seed for a pair of `factory`: the reviewed fork runtime for a listed fork, else the
+/// canonical Uniswap V2 one (which the code proof rejects for any other bytecode).
+pub fn uniswap_v2_pair_code_seed_for_factory(
+    address: Address,
+    factory: Option<Address>,
+) -> AdapterCodeSeed {
+    V2_FORK_PAIR_RUNTIMES
+        .iter()
+        .find(|(fork, _)| Some(*fork) == factory)
+        .map_or_else(
+            || uniswap_v2_pair_code_seed(address),
+            |(_, runtime)| AdapterCodeSeed::new(address, Bytes::from_static(runtime)),
+        )
+}
+
+/// The pool template of `factory`: a listed fork's, else the canonical Uniswap V3 one.
+fn v3_pool_template_for_factory(factory: Address) -> V3RuntimeBytecodeTemplate {
+    V3_FORK_POOL_TEMPLATES
+        .iter()
+        .find(|(fork, ..)| *fork == factory)
+        .map_or_else(uniswap_v3_pool_template, |(_, runtime, immutables)| {
+            V3RuntimeBytecodeTemplate::new(Bytes::from_static(runtime), *immutables)
+        })
+}
+
 /// Render a canonical Uniswap V3 pool runtime-bytecode seed for `address` from
 /// its [`V3Metadata`], if the metadata carries enough immutables to derive it.
 ///
@@ -169,19 +311,16 @@ pub fn v3_code_seed_from_metadata(
     else {
         return Ok(None);
     };
-    uniswap_v3_code_seed(
-        address,
-        &V3ImmutablePatchValues {
-            pool_address: Some(address),
-            factory: Some(factory),
-            token0: Some(token0),
-            token1: Some(token1),
-            fee: Some(fee),
-            tick_spacing: Some(tick_spacing),
-            max_liquidity_per_tick: uniswap_v3_max_liquidity_per_tick(tick_spacing),
-        },
-    )
-    .map(Some)
+    let runtime = v3_pool_template_for_factory(factory).render(&V3ImmutablePatchValues {
+        pool_address: Some(address),
+        factory: Some(factory),
+        token0: Some(token0),
+        token1: Some(token1),
+        fee: Some(fee),
+        tick_spacing: Some(tick_spacing),
+        max_liquidity_per_tick: uniswap_v3_max_liquidity_per_tick(tick_spacing),
+    })?;
+    Ok(Some(AdapterCodeSeed::new(address, runtime)))
 }
 
 /// Render a Uniswap V3 runtime bytecode seed from explicit immutable values.
@@ -609,6 +748,7 @@ fn patch_word(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::b256;
 
     #[test]
     fn computes_uniswap_v3_max_liquidity_per_tick() {
@@ -627,5 +767,44 @@ mod tests {
     fn embedded_artifacts_decode() {
         assert_eq!(uniswap_v2_pair_runtime_bytecode().len(), 11293);
         assert_eq!(uniswap_v3_pool_template().runtime_bytecode.len(), 22142);
+    }
+
+    #[test]
+    fn fork_runtimes_reproduce_the_on_chain_code_hashes() {
+        // HyperEVM WHYPE/USDT0 0.30% pools
+        let pools = [
+            (
+                address!("Ff7B3e8C00e57ea31477c32A5B52a58Eea47b072"),
+                address!("161fB7d6c764f81DAE581E8a4981772750416727"),
+                b256!("54fd1d5b7c9a8f66b43c4f4128a29c5dc9716a73ba0b15230f5a8b9b037f28a8"),
+            ),
+            (
+                address!("B1c0fa0B789320044A6F623cFe5eBda9562602E3"),
+                address!("56aBfaf40F5B7464e9cC8cFF1af13863D6914508"),
+                b256!("fcac612b96130de7b538776f3f435dc831e9e2c9287387edb92e46e3d0e9b9b5"),
+            ),
+        ];
+        for (factory, pool, code_hash) in pools {
+            let metadata = V3Metadata::default()
+                .with_factory(factory)
+                .with_token0(address!("5555555555555555555555555555555555555555"))
+                .with_token1(address!("B8CE59FC3717ada4C02eaDF9682A9e934F625ebb"))
+                .with_fee(3000)
+                .with_tick_spacing(60);
+            let seed = v3_code_seed_from_metadata(pool, &metadata)
+                .expect("renders")
+                .expect("seedable");
+            assert_eq!(seed.code_hash, code_hash);
+        }
+
+        let pairs = [
+            b256!("cd82e2d9daddbf51cbce8d5429a0996e16fc670c4056566f19cf8864ad45a746"),
+            b256!("a9695275563c31643f88b1d24a6ebddce09e67d39e0211b266fb4d905ae78858"),
+            b256!("f38a91f95174c88b53554ef61dfee9d2a5704a54c664c077135184cbf7381e34"),
+        ];
+        let seeded = V2_FORK_PAIR_RUNTIMES.map(|(factory, _)| {
+            uniswap_v2_pair_code_seed_for_factory(Address::ZERO, Some(factory)).code_hash
+        });
+        assert_eq!(seeded, pairs);
     }
 }
