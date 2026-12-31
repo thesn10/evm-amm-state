@@ -387,6 +387,7 @@ async fn execute_discover_round(
         &fork.header,
         SpecId::CANCUN,
     );
+    cache.set_block_gas_limit(None);
 
     let mut touched: BTreeSet<Address> = accounts.iter().copied().collect();
     for &address in accounts {
